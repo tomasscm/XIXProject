@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Pedantic lints are noisy while learning; enable selectively later.
+all = { level = "warn", priority = -1 }
+
+# Dependencies are optimized even in dev builds: egui and h3o are much faster,
+# and our own crates still compile quickly with debug info.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+debug = "line-tables-only" # keeps profiler stack traces readable

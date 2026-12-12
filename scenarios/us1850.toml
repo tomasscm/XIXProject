@@ -1,0 +1,13 @@
+# United States, 1850 -> 1900: the first calibrated scenario.
+#
+# Paths are relative to this file's folder.
+
+name = "United States, 1850"
+start_date = "1850-06-01" # the 1850 census reference day
+seed = 1850
+
+[map]
+# H3 resolution 4: ~1,770 km² per cell, roughly county-sized in 1850.
+resolution = 4
+# Placeholder outline until Phase 1 builds the cell set from NHGIS boundaries.
+outline = "../data/regions/conus_rough.geojson"

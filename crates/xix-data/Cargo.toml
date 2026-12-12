@@ -1,0 +1,16 @@
+[package]
+name = "xix-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+xix-core = { path = "../xix-core" }
+
+[lints]
+workspace = true

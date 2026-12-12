@@ -1,0 +1,19 @@
+[package]
+name = "xix-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "xix"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+xix-core = { path = "../xix-core" }
+xix-data = { path = "../xix-data" }
+
+[lints]
+workspace = true

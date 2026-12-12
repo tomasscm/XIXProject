@@ -1,0 +1,102 @@
+# Source catalog: where each dataset comes from, how to get it, and how much
+# to trust it relative to others (higher `priority` wins when two sources
+# provide the same variable for the same cell and year).
+#
+# `access`:
+#   "registration" - free account and terms acceptance needed; the USER
+#                    downloads the extract and places it under data/raw/<id>/
+#   "direct"       - public download
+#   "request"      - obtained from the authors or an archive on request
+#
+# Raw files never go into git (several licenses forbid redistribution).
+# Exact tables, fields and versions are filled in as each adapter is written.
+
+[nhgis_1850]
+title = "IPUMS NHGIS: 1850 county tables and boundary files"
+url = "https://www.nhgis.org"
+access = "registration"
+license = "IPUMS NHGIS terms of use; cite in publications; no redistribution of raw extracts"
+coverage = { region = "US", years = [1850] }
+priority = 100
+provides = ["pop_total", "pop_white", "pop_free_colored", "pop_enslaved", "pop_male", "pop_female",
+            "pop_foreign_born", "farms", "improved_acres", "farm_value_usd", "home_manufactures_usd",
+            "mfg_establishments", "mfg_capital_usd", "mfg_employees", "mfg_output_usd", "land_area_km2"]
+notes = "Use the 1850 county boundary shapefile (year-matched), not modern counties."
+
+[ipums_usa_1850]
+title = "IPUMS USA: 1850 census microdata (full count or sample) and 1850/1860 slave samples"
+url = "https://usa.ipums.org"
+access = "registration"
+license = "IPUMS USA terms of use; no redistribution of microdata"
+coverage = { region = "US", years = [1850] }
+priority = 90
+provides = []
+notes = "Household structure, occupation (OCC1950), literacy, school attendance, nativity, real property. Aggregated to county distributions by an adapter."
+
+[haines_icpsr_2896]
+title = "Haines: Historical, Demographic, Economic, and Social Data: The United States, 1790-2002 (ICPSR 2896)"
+url = "https://www.icpsr.umich.edu/web/ICPSR/studies/2896"
+access = "registration"
+license = "ICPSR terms of use"
+coverage = { region = "US", years = [1790, 2002] }
+priority = 80
+provides = []
+notes = "County-level census series; cross-check against NHGIS and fill gaps."
+
+[natural_earth]
+title = "Natural Earth: coastline, rivers and lakes (1:10m)"
+url = "https://www.naturalearthdata.com"
+access = "direct"
+license = "Public domain"
+coverage = { region = "world" }
+priority = 50
+provides = ["coast_km"]
+
+[etopo]
+title = "NOAA ETOPO global relief model"
+url = "https://www.ncei.noaa.gov/products/etopo-global-relief-model"
+access = "direct"
+license = "Public domain (US government work)"
+coverage = { region = "world" }
+priority = 60
+provides = ["elevation_mean_m", "ruggedness_m"]
+
+[worldclim]
+title = "WorldClim 2 climatology"
+url = "https://www.worldclim.org"
+access = "direct"
+license = "Free for research and non-commercial use"
+coverage = { region = "world" }
+priority = 50
+provides = ["temp_jan_c", "temp_jul_c", "precip_annual_mm"]
+notes = "Modern (1970-2000) climate used as a proxy for the 19th century; flagged quality = 'assumed'."
+
+[galor_ozak_csi]
+title = "Galor & Ozak caloric suitability index"
+url = "https://ozak.github.io/Caloric-Suitability-Index/"
+access = "direct"
+license = "See authors' terms"
+coverage = { region = "world" }
+priority = 50
+provides = ["caloric_suitability"]
+notes = "URL to verify when the adapter is written."
+
+[atack_transport_gis]
+title = "Atack: historical US railroad and canal GIS files"
+url = "https://my.vanderbilt.edu/jeremyatack/data-downloads/"
+access = "direct"
+license = "See author's terms; cite Atack"
+coverage = { region = "US", years = [1826, 1911] }
+priority = 70
+provides = ["rail_km", "canal_km"]
+notes = "URL to verify when the adapter is written."
+
+[usgs_mrds]
+title = "USGS Mineral Resources Data System"
+url = "https://mrdata.usgs.gov/mrds/"
+access = "direct"
+license = "Public domain (US government work)"
+coverage = { region = "US" }
+priority = 50
+provides = []
+notes = "Point deposits (coal, iron, gold, ...); variables to be added to the registry."
