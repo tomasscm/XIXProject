@@ -41,6 +41,39 @@ pub fn sequential(t: f32, dark_mode: bool) -> Color32 {
     Color32::from_rgb(mix(r0, r1), mix(g0, g1), mix(b0, b1))
 }
 
+/// Categorical palette (dataviz reference, slots 1–8), for telling series
+/// apart. Assigned in fixed order, never cycled into new hues.
+const CATEGORICAL_LIGHT: [Color32; 8] = [
+    Color32::from_rgb(0x25, 0x7d, 0xe0), // blue
+    Color32::from_rgb(0xf4, 0x72, 0x30), // orange
+    Color32::from_rgb(0x00, 0xb8, 0x94), // aqua
+    Color32::from_rgb(0xf2, 0xa6, 0x00), // yellow
+    Color32::from_rgb(0xee, 0x7f, 0xac), // magenta
+    Color32::from_rgb(0x00, 0x8a, 0x17), // green
+    Color32::from_rgb(0x6a, 0x4c, 0xe2), // violet
+    Color32::from_rgb(0xec, 0x46, 0x47), // red
+];
+const CATEGORICAL_DARK: [Color32; 8] = [
+    Color32::from_rgb(0x33, 0x8c, 0xed),
+    Color32::from_rgb(0xe7, 0x66, 0x24),
+    Color32::from_rgb(0x00, 0xa8, 0x88),
+    Color32::from_rgb(0xd2, 0x8e, 0x05),
+    Color32::from_rgb(0xe2, 0x4d, 0x8b),
+    Color32::from_rgb(0x0a, 0xac, 0x23),
+    Color32::from_rgb(0x98, 0x87, 0xef),
+    Color32::from_rgb(0xeb, 0x62, 0x63),
+];
+
+/// Color of series `slot` (0-based). Charts have at most 8 series.
+pub fn categorical(slot: usize, dark_mode: bool) -> Color32 {
+    let palette = if dark_mode {
+        &CATEGORICAL_DARK
+    } else {
+        &CATEGORICAL_LIGHT
+    };
+    palette[slot.min(palette.len() - 1)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

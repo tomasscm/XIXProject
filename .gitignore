@@ -1,10 +1,12 @@
 # Rust
 /target/
 
-# Data: raw downloads (licenses forbid redistribution) and derived files
-/data/raw/
-/data/interim/
-/data/processed/
+# Data: raw downloads (licenses forbid redistribution) and derived files.
+# Everything under data/ is ignored except the hand-written catalog and outlines,
+# so a download saved in the wrong folder still cannot be committed.
+/data/*
+!/data/catalog/
+!/data/regions/
 /runs/
 
 # Python

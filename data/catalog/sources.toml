@@ -21,7 +21,8 @@ priority = 100
 provides = ["pop_total", "pop_white", "pop_free_colored", "pop_enslaved", "pop_male", "pop_female",
             "pop_foreign_born", "farms", "improved_acres", "farm_value_usd", "home_manufactures_usd",
             "mfg_establishments", "mfg_capital_usd", "mfg_employees", "mfg_output_usd", "land_area_km2"]
-notes = "Use the 1850 county boundary shapefile (year-matched), not modern counties."
+datasets = ["1850_cPAX", "1850_cAg", "1850_1959_cFV", "1850_sPAX"]
+notes = "Year-matched 1850 county boundaries (2008 TIGER/Line basis). mfg_establishments is state-level only (1850_sPAX). Extract list: docs/DATA.md."
 
 [ipums_usa_1850]
 title = "IPUMS USA: 1850 census microdata (full count or sample) and 1850/1860 slave samples"

@@ -45,7 +45,14 @@ XIXProject/
   Cargo.toml                       # [workspace]
   crates/
     xix-core/   # headless sim library (no UI, no file I/O beyond serde types)
-      calendar.rs   # Date, scheduler (synchronous + staggered), event queue
+      calendar.rs   # Date, Cadence (daily/every/monthly/yearly/staggered), staggered bins
+      events.rs     # date-keyed event queue
+      rng.rs        # deterministic RNG streams per (seed, stream, day, entity)
+      ids.rs        # stable EntityIds
+      money.rs      # Money: exact integer mills
+      sim.rs        # Kernel, Model trait, system schedule, daily step
+      recorder.rs   # daily time series of indicators
+      demo.rs       # Phase 2 toy economy (temporary; replaced in Phase 3)
       grid.rs       # CellIdx <-> h3o CellIndex, neighbors, regions
       projection.rs # map projections (Albers equal-area) for drawing and picking
       geography.rs  # static geography, depleting stocks, weather/seasons, disease ecology
@@ -63,7 +70,6 @@ XIXProject/
       knowledge/    # DAG of physical + social technologies, diffusion, invention
       institutions/ # jurisdictions, control graph, rule statements, compiled params
       politics/     # action situations, groups, power, veto/pivots, movements, conflict
-      world.rs      # World, system registry, deterministic RNG streams
       stats.rs      # aggregation, mobility, flow of funds, complexity (ECI), dispersion
     xix-data/   # content TOML + processed Parquet -> World; writes run outputs
     xix-cli/    # headless runs and parameter sweeps
@@ -94,6 +100,34 @@ XIXProject/
   - cross-cell steps use compute-then-apply passes;
   - RNG is seeded per (seed, day, entity);
   - debug builds check stock-flow and material invariants daily.
+
+### The kernel as built (Phase 2)
+- **Kernel and model.** `Kernel<E>` ([sim.rs](../crates/xix-core/src/sim.rs)) holds what every model shares: date, `RngStreams`, `IdGen`, `Ledger`, `EventQueue<E>` and the shared `Arc<Grid>`. A model implements `Model`: it has an `Event` type, handles events (`on_event`), reports daily indicators (`observe`) and per-cell map layers (`cell_layers`). Systems are plain functions `fn(&mut Kernel, &mut M, Bin) -> Result<(), SimError>`, registered with a name and a `Cadence`.
+- **One day** (`Sim::step`):
+  1. events due today, in scheduling order (an event may schedule more for the same day);
+  2. systems whose cadence fires, in registration order; staggered systems get the `Bin` of entities that run today;
+  3. the ledger closes the day (invariant check every `check_every` days and on 31 December; every day in debug builds);
+  4. the model's indicators and the day's gross flows are recorded, and flows are added into a yearly matrix;
+  5. the date advances.
+
+  An event a system schedules for today runs the next morning.
+- **Staggered bins:** `bin_of(id, period) = mix64(id ^ salt) % period`; the day's bin is `day_number % period`, with day numbers counted from year 1, so the phase does not depend on the start date. Each entity runs exactly once per period (tested). A particle that survives a merge keeps its id, and so its bin.
+- **RNG streams:** a `Pcg32` seeded by SplitMix64-mixing (scenario seed, stream name hash, day, entity id). `Stream::named` hashes at compile time. Draws do not depend on processing order or thread count.
+- **Money** is an `i64` count of mills (1/1000 dollar). Behaviour uses `f64`; amounts are rounded to mills before they reach the ledger, so the identities hold exactly.
+- **Ledger** ([ledger.rs](../crates/xix-core/src/ledger.rs)):
+  - Positions are keyed by (holder, instrument, issuer), each an asset of the holder and a liability of the issuer. Specie has no issuer (outside money). No position is negative.
+  - Sectors: households, producers, banks, one per government jurisdiction, central bank, rest of world. Flows: consumption, investment, government purchases, exports, imports, wages, rent, interest, dividends, taxes, transfers.
+  - Changes only through `pay` (moves a claim and records a flow), `exchange` (equal-value claims swap, no flow: loans, repayments, bond purchases), `endow` (outside money appears: opening balances, mining) and `merge`/`split` (particle bookkeeping, same sector). Paying with your own IOU creates it; receiving a claim on yourself extinguishes it.
+  - `check` recounts everything. Flow rows must sum to zero. Each sector's net financial assets must equal opening + net flows + outside money received. The running totals and the issuer index must match the recount.
+  - A property test applies random sequences of payments, loans, repayments, merges and splits. After each it asserts that the check passes, total specie is unchanged, and a failed operation changed nothing.
+- **Particles** ([particles.rs](../crates/xix-core/src/particles.rs)): `ParticleSet<T: ParticleState>` stores (id, weight, per-unit state). Merges are allowed only between equal `merge_key`s; the heavier particle survives; states combine by weighted average. A split clones the state. `plan_merges(max_per_key, distance)` greedily picks the closest pairs in each crowded key. Merge and split return records the caller mirrors in the ledger.
+- **Recorder:** one row per day, columns fixed by the first observation. `xix run --out DIR` writes `timeseries.csv` and `flows_yearly.csv` (via `xix-data`).
+- **UI:** the simulation runs on its own thread, which owns the `Sim`. The UI sends commands (play, pause, step, speed) over a channel and receives updates (date, new recorder rows, map layers) over another, at most ~30 a second.
+- **Toy economy** ([demo.rs](../crates/xix-core/src/demo.rs)): stands in until Phase 3.
+  - Synthetic population, one producer per cell, specie only.
+  - Wages are staggered over 7 days, consumption over 30 days with a 20% share spent in neighbouring cells, government spending on the 1st of the month, a tax on 31 December, demography on 1 January (growth, splits, merges), and elections every four years that shift the tax rate.
+  - Total specie is conserved while the population grows, so wages deflate. That is expected: there is no money creation until banks arrive.
+- **Measured** (release build, US grid, 4,388 cells, 4,400–8,700 household particles): a 50-year run takes 24 s, about 124 simulated years per minute, against a target of 5.
 
 ## People and households
 - **The household is the consumption, labor-supply and portfolio unit.** Each particle carries:
@@ -274,13 +308,13 @@ Households use bounded-rational **multi-stage budgeting** over a **nested, non-h
 - **Access:** NHGIS and IPUMS require the **user's** free accounts and acceptance of their terms; the user downloads those extracts. Claude asks before any other download.
 
 ## Phases (each ends runnable; v1 first, depth later)
-- **Phase 0: Foundations.**
+- **Phase 0: Foundations.** *(done)*
   - Install the tools above (with OK); `git init` and `.gitignore`.
   - Create the 4-crate workspace; fmt/clippy/test; bacon.
   - H3 res-4 grid for the US; the app draws the map with pan, zoom and hover.
   - ETL skeleton (uv, registry, catalog).
 - **Phase 1: Geography and the 1850 data layer.** Adapters, allocators and merge produce Parquet. Load into `World`. UI: layers, inspector with provenance, state aggregation.
-- **Phase 2: Kernel.** Calendar, synchronous and staggered scheduler, event queue, RNG streams, `ParticleSet`, multi-jurisdiction ledger with invariants, recorder, CLI, background sim thread with play/pause/speed. Leave room for mobile entities (armies, ships).
+- **Phase 2: Kernel.** *(done, with a toy economy standing in for Phase 3)* Calendar, synchronous and staggered scheduler, event queue, RNG streams, `ParticleSet`, multi-jurisdiction ledger with invariants, recorder, CLI, background sim thread with play/pause/speed. Leave room for mobile entities (armies, ships).
 - **Phase 3: Aspatial economy v1 (one "island").**
   - Product tree, aggregation compiler and a coarse first cut (about 30–40 goods).
   - Households: rosters, time budget with domestic production, household enterprise, portfolio, multi-stage demand (subsistence → needs → product nests → varieties).

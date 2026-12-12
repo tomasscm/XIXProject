@@ -35,6 +35,8 @@ class Source:
     priority: int
     coverage: dict = field(default_factory=dict)
     provides: tuple[str, ...] = ()
+    # Upstream dataset codes to request, e.g. NHGIS "1850_cPAX".
+    datasets: tuple[str, ...] = ()
     notes: str = ""
 
 
@@ -78,6 +80,7 @@ def load_sources(
     for sid, spec in raw.items():
         spec = dict(spec)
         spec["provides"] = tuple(spec.get("provides", ()))
+        spec["datasets"] = tuple(spec.get("datasets", ()))
         try:
             src = Source(id=sid, **spec)
         except TypeError as e:

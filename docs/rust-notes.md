@@ -80,3 +80,53 @@ In [main.rs](../crates/xix-app/src/main.rs) `map_panel`, `self.map.show(...)` bo
 ### Tests
 - `#[cfg(test)] mod tests { ... }` at the bottom of a file is compiled only by `cargo test`. Tests sit next to the code they check and can reach private items.
 - `env!("CARGO_MANIFEST_DIR")` is the crate's folder at compile time. The scenario tests use it to find repository files wherever the tests run from.
+
+## Phase 2: the simulation kernel
+
+### Generics, trait bounds and associated types
+- `ParticleSet<T>` ([particles.rs](../crates/xix-core/src/particles.rs)) works for any per-unit state `T`. The `impl<T: ParticleState> ParticleSet<T>` block says its methods need `T` to implement our `ParticleState` trait.
+- `trait ParticleState: Clone` makes `Clone` a **supertrait**: every `ParticleState` must also be `Clone`.
+- `type Key: Ord + Clone;` inside the trait is an **associated type**: each implementation picks its key (the demo uses `CellIdx`). `Model::Event` ([sim.rs](../crates/xix-core/src/sim.rs)) works the same way, so `Kernel<M::Event>` holds exactly the model's own event type.
+- `impl<E> Default for EventQueue<E>` is written by hand ([events.rs](../crates/xix-core/src/events.rs)) because `#[derive(Default)]` would also demand `E: Default`.
+
+### Function pointers and closures as arguments
+- A system is a `fn(&mut Kernel<..>, &mut M, Bin) -> Result<..>` ([sim.rs](../crates/xix-core/src/sim.rs), `SystemFn`): a plain function pointer, stored in a `Vec`. That is enough while systems keep their state in the model; trait objects (`Box<dyn System>`) can come later.
+- `plan_merges(max, distance: F) where F: Fn(&Particle<T>, &Particle<T>) -> f64` takes any closure. In [demo.rs](../crates/xix-core/src/demo.rs) `demography`, the closure reads the ledger to compare money per household. Particles don't know about the ledger, but the caller's closure does.
+
+### Exact money and operator overloading
+- `Money(i64)` counts mills ([money.rs](../crates/xix-core/src/money.rs)). Implementing `Add`, `Sub`, `Neg`, `AddAssign` and `Sum` lets us write `a + b`, `total -= x` and `.sum()`.
+- Integer sums are exact, so "every row sums to zero" can be checked with `==` rather than "close enough".
+
+### Determinism: `BTreeMap` vs `HashMap`
+- A `HashMap` iterates in a random order that changes between runs. Use one only for lookups (the particle index, the ledger's owner map).
+- A `BTreeMap` keeps keys sorted. The ledger's positions are keyed by `(holder, instrument, issuer)`, so `held.range(start..).take_while(..)` jumps straight to one holder's positions, and iterating everything always goes in the same order.
+
+### Collect, then mutate
+You cannot change a map while iterating over it: the iterator borrows the map. `Ledger::merge` first collects the positions into a `Vec` (`let held: Vec<_> = self.holdings(absorbed).collect();`), the borrow ends, and then the loop mutates the map.
+
+### Destructuring for disjoint borrows
+`let Demo { params, producers, households, .. } = m;` in [demo.rs](../crates/xix-core/src/demo.rs) `wages` turns one `&mut Demo` into separate `&mut` references to each field. We can then mutate `producers` while reading `households`, which a method call on `m` would not allow.
+
+### `const fn`, `macro_rules!` and `cfg!`
+- `Stream::named("demo.spending")` is a `const fn` ([rng.rs](../crates/xix-core/src/rng.rs)): in a `const` item, the hash is computed at compile time. Const functions may use `while` loops but not iterators yet.
+- `labelled_enum!` ([ledger.rs](../crates/xix-core/src/ledger.rs)) is a declarative macro. It writes each enum together with its `ALL` list, `COUNT`, `index()` and `label()`, so adding a variant cannot leave those out of sync.
+- `cfg!(debug_assertions)` is `true` in debug builds. `Sim::new` uses it to check the ledger daily in debug builds and every 30 days in release builds.
+
+### More error handling
+- `#[error(transparent)] Ledger(#[from] LedgerError)` in `SimError` lets `?` turn a ledger error into a simulation error automatically.
+- `SimError::During { source: Box<SimError>, .. }` wraps an error with context (which system, which day). The `Box` is needed because a type cannot contain itself directly: its size would be infinite.
+- `let Some(x) = ... else { return ... };` ("let-else") and `if let A = a && let B = b { .. }` (let-chains, Rust 2024) keep the happy path unindented ([ledger.rs](../crates/xix-core/src/ledger.rs) `check`, [main.rs](../crates/xix-app/src/main.rs) `apply`).
+
+### serde helpers
+- `#[serde(try_from = "String", into = "String")]` on `Date` ([calendar.rs](../crates/xix-core/src/calendar.rs)) makes serde read a date via `TryFrom<String>`. A bad date in a scenario file is then rejected at load time with a clear message.
+- `#[serde(default)]` on `DemoParams` fills any field the `[demo]` table leaves out from `impl Default`.
+
+### Threads, channels, `Send` and `Drop`
+- [sim_thread.rs](../crates/xix-app/src/sim_thread.rs) moves the `Sim` into a thread with a `move` closure. Only that thread owns it, so no locks are needed.
+- Two `mpsc` channels carry commands one way and updates the other.
+- `where M: Model + Send + 'static` states what crossing threads needs. `Send`: the value may be moved to another thread. `'static`: it holds no borrowed data that could disappear first.
+- `impl Drop for SimHandle` runs when the window closes: it sends `Shutdown` and `join`s the thread, so the simulation never outlives the app.
+- `std::mem::replace(&mut self.flows, fresh)` ([ledger.rs](../crates/xix-core/src/ledger.rs) `close_day`) takes a value out of a `&mut` field by putting a new one in its place.
+
+### Property-based tests
+[ledger.rs](../crates/xix-core/src/ledger.rs) `props` uses **proptest**. Instead of hand-picked cases, it generates hundreds of random sequences of operations and checks that invariants hold after every step. When a sequence fails, proptest shrinks it to a minimal failing example.

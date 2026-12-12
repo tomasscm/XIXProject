@@ -11,10 +11,16 @@ It combines households and firms as boundedly rational agents, money and real re
 
 ## Run
 
-To open the map viewer:
+To open the map viewer (add `-- --play` to start the simulation right away):
 
 ```powershell
 cargo run -p xix-app --release
+```
+
+To run the simulation without the UI for 10 years and write CSV results:
+
+```powershell
+cargo run -p xix-cli --release -- run --years 10 --out runs/demo
 ```
 
 To print grid statistics for a scenario:

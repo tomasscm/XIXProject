@@ -33,6 +33,38 @@ data/processed/<scenario>/*.parquet   what the Rust simulation loads (xix-data)
 
 The exact tables and fields for each source are written into the catalog as its adapter is built (Phase 1).
 
+### NHGIS 1850 extract (`data/raw/nhgis_1850/`)
+
+In the [Data Finder](https://data2.nhgis.org/main), set the Years filter to **1850**, then add these to the Data Cart. Dataset codes start with `c` for county-level and `s` for state-level tables.
+
+**Source tables, county level.** These are the core of the 1850 hex layer.
+
+| Dataset | Tables | Feeds |
+|---|---|---|
+| `1850_cPAX` | **All 50 tables.** Main ones: NT1 total population; NT4 race/slave status by sex by age; NT18 dwellings; NT19 families; NT40 nativity; NT2–3 urban population; NT10–17 births, marriages and deaths; NT20–32 schools and illiteracy; NT33–35 farm totals; NT44–46 manufacturing capital, employment and output; NT57–58 water and rail transport | Population, households, demography, education, starting capital, transport |
+| `1850_cAg` | **All 11 tables.** Farms; improved and unimproved land; farm and implement values; livestock; 30 crop quantities, with 1859/60 prices and values; value of non-field-crop groups | Agriculture, land use, the home-production baseline |
+| `1850_1959_cFV` | NT001, average value of farmland and buildings | Land values |
+
+At the Options step, choose geographic level **County** for these.
+
+**Source tables, state level.** These calibrate things the county tables lack.
+
+| Dataset | Tables | Feeds |
+|---|---|---|
+| `1850_sPAX` | **All 55 tables.** Main ones: NT13–14 families and family size; NT15–16 slaveholders by size of holding; NT17–18 occupations of free males; NT19–20 average wages and board; NT21–23 banks, bank assets and money in circulation; NT24 real and personal property; NT25–37 manufacturing establishments, wages, raw materials and profit | Wages, the occupation mix, banking and money, wealth, manufacturing technique coefficients |
+
+At the Options step, choose **State**.
+
+**GIS files** (shapefiles):
+- **1850 County, United States, basis 2008 TIGER/Line +.** Use this one rather than the 2000 basis: its coastlines and borders are more accurate.
+- **1850 State, United States, basis 2000 TIGER/Line +.** This is the only basis offered for 1850 states.
+
+**Extract options:** source tables as **CSV**, with the extra descriptive header row (names are easier to check). Leave time series tables out.
+
+Unzip everything into `data/raw/nhgis_1850/`; the adapter looks for the CSVs and shapefiles inside it. The first extract (`nhgis0001`, December 2026) is there: `1850_cPAX`, `1850_cAg`, `1850_sPAX`, all years of `1850_1959_cFV`, a nominal time-series table, and county/state shapefiles for 1850–1900 on the 2000 TIGER basis. The adapter will accept either boundary basis. Notes:
+- County manufacturing tables give capital, employees and output, but not the number of establishments; that exists only at state level.
+- The censuses later than 1850 are for validation (Phase 4 compares a run against 1860). They can wait, or be added now: the same datasets for 1860 plus the 1860 county boundaries.
+
 ## Running the pipeline
 
 The pipeline needs [uv](https://docs.astral.sh/uv/).

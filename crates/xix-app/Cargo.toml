@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 eframe = { version = "0.38.0", features = ["glow"] }
+egui_plot = "0.39.0"
 xix-core = { path = "../xix-core" }
 xix-data = { path = "../xix-data" }
 

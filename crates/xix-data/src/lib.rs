@@ -5,6 +5,7 @@
 //! here lets `xix-core` stay pure and easy to test.
 
 pub mod outline;
+pub mod output;
 pub mod scenario;
 
 pub use scenario::Scenario;
