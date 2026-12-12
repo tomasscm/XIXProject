@@ -140,11 +140,17 @@ pub struct Demo {
 }
 
 /// Builds the demo simulation on `grid`.
+///
+/// `population` (indexed by `CellIdx`) says where households live; the total
+/// is scaled to `params.households`. Without it, households follow a
+/// synthetic density. Cells with no population get no households, but keep
+/// a producer so every cell has one.
 pub fn build(
     grid: Arc<Grid>,
     start: Date,
     seed: u64,
     params: DemoParams,
+    population: Option<&[f64]>,
 ) -> Result<Sim<Demo>, SimError> {
     let mut k: Kernel<DemoEvent> = Kernel::new(grid, start, seed);
     let grid = Arc::clone(&k.grid);
@@ -153,29 +159,38 @@ pub fn build(
     k.ledger
         .register(government, Sector::Government(JurisdictionId(0)))?;
 
-    // Spread the households over cells by the synthetic density.
-    let density: Vec<f64> = grid
-        .indices()
-        .map(|c| {
-            let ll = grid.center(c);
-            synthetic_density(ll.lat(), ll.lng()) * grid.area_km2(c)
-        })
-        .collect();
+    // Spread the households over cells by population, real or synthetic.
+    // `filter` turns a population of the wrong length into `None`.
+    let density: Vec<f64> = match population.filter(|p| p.len() == grid.len()) {
+        Some(p) => p.iter().map(|&v| if v > 0.0 { v } else { 0.0 }).collect(),
+        None => grid
+            .indices()
+            .map(|c| {
+                let ll = grid.center(c);
+                synthetic_density(ll.lat(), ll.lng()) * grid.area_km2(c)
+            })
+            .collect(),
+    };
     let total_density: f64 = density.iter().sum();
+    if total_density <= 0.0 {
+        return Err(SimError::Setup("the population is zero everywhere".into()));
+    }
 
     let mut households = ParticleSet::new();
     let mut producers = Vec::with_capacity(grid.len());
     for cell in grid.indices() {
         let weight = params.households * density[cell.index()] / total_density;
 
-        let hh = k.ids.next_id();
-        k.ledger.register(hh, Sector::Households)?;
-        k.ledger.endow(
-            hh,
-            Instrument::Specie,
-            Money::from_dollars(params.money_per_household * weight),
-        )?;
-        households.insert(hh, weight, Household { cell })?;
+        if weight > 0.0 {
+            let hh = k.ids.next_id();
+            k.ledger.register(hh, Sector::Households)?;
+            k.ledger.endow(
+                hh,
+                Instrument::Specie,
+                Money::from_dollars(params.money_per_household * weight),
+            )?;
+            households.insert(hh, weight, Household { cell })?;
+        }
 
         let id = k.ids.next_id();
         k.ledger.register(id, Sector::Producers)?;
@@ -270,6 +285,9 @@ fn pay_shares(
     payees: &[(EntityId, f64)],
     total: Money,
 ) -> Result<(), SimError> {
+    // Only positive shares: a payee with weight 0 gets nothing, not even the
+    // rounding remainder that goes to the last payee.
+    let payees: Vec<(EntityId, f64)> = payees.iter().copied().filter(|&(_, w)| w > 0.0).collect();
     let weight_sum: f64 = payees.iter().map(|&(_, w)| w).sum();
     if total.is_zero() || weight_sum <= 0.0 {
         return Ok(());
@@ -338,10 +356,16 @@ fn consumption(k: &mut Kernel<DemoEvent>, m: &mut Demo, bin: Bin) -> Result<(), 
         let spend = money.scale(rate);
 
         let cell = hh.state.cell;
-        // `k.grid` and `k.ledger` are different fields: borrowing the first
-        // immutably and the second mutably at once is allowed.
-        let neighbors = k.grid.neighbors(cell);
-        let away = if neighbors.is_empty() {
+        // Trade only with neighbouring cells where people live: a producer
+        // with no workers would keep the money and never pay it out.
+        let shops: Vec<(EntityId, f64)> = k
+            .grid
+            .neighbors(cell)
+            .iter()
+            .filter(|n| m.cell_households[n.index()] > 0.0)
+            .map(|n| (m.producers[n.index()].id, 1.0))
+            .collect();
+        let away = if shops.is_empty() {
             Money::ZERO
         } else {
             spend.scale(m.params.trade_share)
@@ -349,10 +373,6 @@ fn consumption(k: &mut Kernel<DemoEvent>, m: &mut Demo, bin: Bin) -> Result<(), 
         let home = m.producers[cell.index()].id;
         k.ledger
             .pay(Flow::Consumption, hh.id, home, Means::SPECIE, spend - away)?;
-        let shops: Vec<(EntityId, f64)> = neighbors
-            .iter()
-            .map(|n| (m.producers[n.index()].id, 1.0))
-            .collect();
         pay_shares(&mut k.ledger, Flow::Consumption, hh.id, &shops, away)?;
     }
     Ok(())
@@ -549,6 +569,7 @@ mod tests {
             Date::parse("1850-06-01").unwrap(),
             seed,
             params,
+            None,
         )
         .unwrap()
     }

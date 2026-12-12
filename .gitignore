@@ -20,3 +20,6 @@ __pycache__/
 .vscode/settings.json
 .DS_Store
 Thumbs.db
+
+# Session worktrees (Claude desktop app)
+/.worktrees/

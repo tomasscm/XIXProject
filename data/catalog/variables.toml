@@ -8,6 +8,8 @@
 #   kind = "intensive"   rates, means, indices: weighted mean (see `weight`)
 #   kind = "categorical" shares of a category: weighted mean of shares
 #
+# `label` is the short name shown in the app.
+#
 # `weight` (intensive/categorical only): "area" or the name of an extensive
 # variable, e.g. "pop_total" for population-weighted means.
 #
@@ -15,6 +17,7 @@
 # traced back to the source tables; the model maps them to its own groups.
 
 [land_area_km2]
+label = "Land area"
 unit = "km2"
 kind = "extensive"
 description = "Land area (excluding major water bodies)."
@@ -22,36 +25,49 @@ description = "Land area (excluding major water bodies)."
 # --- Population (1850 census) -------------------------------------------------
 
 [pop_total]
+label = "Population"
 unit = "persons"
 kind = "extensive"
 description = "Total population."
 
 [pop_white]
+label = "White population"
 unit = "persons"
 kind = "extensive"
 description = "White population (census category)."
 
 [pop_free_colored]
+label = "Free population of color"
 unit = "persons"
 kind = "extensive"
 description = "Free population of color (census category 'free colored')."
 
 [pop_enslaved]
+label = "Enslaved population"
 unit = "persons"
 kind = "extensive"
 description = "Enslaved population (census category 'slave')."
 
 [pop_male]
+label = "Males"
 unit = "persons"
 kind = "extensive"
 description = "Male population."
 
 [pop_female]
+label = "Females"
 unit = "persons"
 kind = "extensive"
 description = "Female population."
 
+[pop_urban]
+label = "Urban population"
+unit = "persons"
+kind = "extensive"
+description = "Population of incorporated places with 2,500 or more inhabitants."
+
 [pop_foreign_born]
+label = "Foreign-born"
 unit = "persons"
 kind = "extensive"
 description = "Foreign-born free population."
@@ -59,21 +75,25 @@ description = "Foreign-born free population."
 # --- Agriculture (1850 agricultural census) -----------------------------------
 
 [farms]
+label = "Farms"
 unit = "count"
 kind = "extensive"
 description = "Number of farms."
 
 [improved_acres]
+label = "Improved farmland"
 unit = "acres"
 kind = "extensive"
 description = "Improved farmland."
 
 [farm_value_usd]
+label = "Farm value"
 unit = "usd_current"
 kind = "extensive"
 description = "Cash value of farms."
 
 [home_manufactures_usd]
+label = "Home manufactures"
 unit = "usd_current"
 kind = "extensive"
 description = "Value of home-made manufactures (agricultural schedule)."
@@ -81,21 +101,25 @@ description = "Value of home-made manufactures (agricultural schedule)."
 # --- Manufacturing (1850 census of manufactures) ------------------------------
 
 [mfg_establishments]
+label = "Manufacturing establishments"
 unit = "count"
 kind = "extensive"
 description = "Manufacturing establishments (annual product of $500 or more)."
 
 [mfg_capital_usd]
+label = "Manufacturing capital"
 unit = "usd_current"
 kind = "extensive"
 description = "Capital invested in manufacturing."
 
 [mfg_employees]
+label = "Manufacturing employment"
 unit = "persons"
 kind = "extensive"
 description = "Persons employed in manufacturing."
 
 [mfg_output_usd]
+label = "Manufacturing output"
 unit = "usd_current"
 kind = "extensive"
 description = "Annual value of manufactured product."
@@ -103,36 +127,42 @@ description = "Annual value of manufactured product."
 # --- Physical geography -------------------------------------------------------
 
 [elevation_mean_m]
+label = "Mean elevation"
 unit = "m"
 kind = "intensive"
 weight = "area"
 description = "Mean elevation."
 
 [ruggedness_m]
+label = "Ruggedness"
 unit = "m"
 kind = "intensive"
 weight = "area"
 description = "Terrain ruggedness (mean absolute elevation difference to neighbors)."
 
 [temp_jan_c]
+label = "January temperature"
 unit = "degC"
 kind = "intensive"
 weight = "area"
 description = "Mean January temperature (modern climatology used as a proxy)."
 
 [temp_jul_c]
+label = "July temperature"
 unit = "degC"
 kind = "intensive"
 weight = "area"
 description = "Mean July temperature (modern climatology used as a proxy)."
 
 [precip_annual_mm]
+label = "Annual precipitation"
 unit = "mm"
 kind = "intensive"
 weight = "area"
 description = "Annual precipitation (modern climatology used as a proxy)."
 
 [caloric_suitability]
+label = "Caloric suitability"
 unit = "kcal_per_ha_per_year"
 kind = "intensive"
 weight = "area"
@@ -141,21 +171,39 @@ description = "Potential caloric yield of pre-1500 crops (soil and climate suita
 # --- Transport (lines allocated as length per cell) ---------------------------
 
 [coast_km]
+label = "Coastline"
 unit = "km"
 kind = "extensive"
 description = "Length of sea coastline."
 
 [navigable_river_km]
+label = "Navigable rivers"
 unit = "km"
 kind = "extensive"
 description = "Length of navigable rivers."
 
 [canal_km]
+label = "Canals"
 unit = "km"
 kind = "extensive"
 description = "Length of canals in operation."
 
+[water_transport]
+label = "Water transport"
+unit = "share"
+kind = "categorical"
+weight = "area"
+description = "Share of land in counties the census lists as served by water transport (1850)."
+
+[rail_transport]
+label = "Rail transport"
+unit = "share"
+kind = "categorical"
+weight = "area"
+description = "Share of land in counties the census lists as served by a railroad (1850)."
+
 [rail_km]
+label = "Railroads"
 unit = "km"
 kind = "extensive"
 description = "Length of railroad in operation."

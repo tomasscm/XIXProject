@@ -9,5 +9,13 @@ seed = 1850
 [map]
 # H3 resolution 4: ~1,770 km² per cell, roughly county-sized in 1850.
 resolution = 4
-# Placeholder outline until Phase 1 builds the cell set from NHGIS boundaries.
+# Rough outline, used only when the processed data below is missing.
 outline = "../data/regions/conus_rough.geojson"
+
+[data]
+# Built by `uv run xixetl build` from the NHGIS extract (see docs/DATA.md):
+# the map's cells (land in 1850 or 1900 counties), their 1850 census values
+# and their 1850 states. Without it the map is tiled from the outline above
+# and shows no census layers.
+processed = "../data/processed/us1850"
+catalog = "../data/catalog"

@@ -422,6 +422,9 @@ impl Ledger {
             return Err(LedgerError::MissingIssuer(instrument));
         }
         let s = self.sector_idx(holder)?;
+        if amount.is_zero() {
+            return Ok(()); // like `pay`: nothing to record
+        }
         let means = Means {
             instrument,
             issuer: None,

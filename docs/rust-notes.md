@@ -130,3 +130,46 @@ You cannot change a map while iterating over it: the iterator borrows the map. `
 
 ### Property-based tests
 [ledger.rs](../crates/xix-core/src/ledger.rs) `props` uses **proptest**. Instead of hand-picked cases, it generates hundreds of random sequences of operations and checks that invariants hold after every step. When a sequence fails, proptest shrinks it to a minimal failing example.
+
+## Phase 1: loading the 1850 data
+
+### Missing values: `NaN` inside, `Option` outside
+- `CellVariable` ([base.rs](../crates/xix-core/src/base.rs)) stores `values: Vec<f64>` with `NaN` for "no data". That is compact (8 bytes a cell) and is the convention of the Parquet and pandas side. A `Vec<Option<f64>>` would take 16.
+- The public accessor converts at the boundary: `get(cell) -> Option<f64>` is `self.values.get(i).copied().filter(|v| !v.is_nan())`. Callers then can't forget the check: `NaN` silently poisons arithmetic, while `Option` makes the compiler insist.
+- `NaN` is not equal to anything, itself included, so test with `v.is_nan()`, never `v == f64::NAN`. `f64::max` ignores a `NaN` argument: `NaN.max(0.0)` is `0.0` (used in `free_population`, [scenario.rs](../crates/xix-data/src/scenario.rs)).
+- Floats implement only `PartialOrd` (because of `NaN`), so `sort()` won't compile on a `Vec<f64>`. `sort_by(f64::total_cmp)` supplies a total order ([layers.rs](../crates/xix-app/src/layers.rs) `log_range`, [main.rs](../crates/xix-cli/src/main.rs) `data`).
+
+### `Option` combinators
+Small chains that replace nested `match`es:
+- `self.cell_region.get(i).copied().flatten()` ([base.rs](../crates/xix-core/src/base.rs) `Regions::of`): `get` gives `Option<&Option<RegionIdx>>`, `copied` gives `Option<Option<..>>`, and `flatten` gives `Option<RegionIdx>`.
+- `(land > 0.0).then(|| v / land)` (`map_value`): `bool::then` turns a condition into `Some(..)` or `None`.
+- `population.filter(|p| p.len() == grid.len())` ([demo.rs](../crates/xix-core/src/demo.rs) `build`): keep the value only if it passes.
+- `region.map_or("–", |r| r.name.as_str())` and `group(b).is_some_and(|gb| gb == ga)` ([main.rs](../crates/xix-app/src/main.rs), [map_view.rs](../crates/xix-app/src/map_view.rs)).
+
+### Moving out vs borrowing, again
+- `world.notice.unwrap()` *moves* the `String` out of `world`, so using `world` afterwards fails with E0382 ("borrow of partially moved value"). `world.notice.as_deref().unwrap()` borrows instead, giving a `&str` (test in [scenario.rs](../crates/xix-data/src/scenario.rs)).
+- To take a struct apart on purpose, destructure it: `let World { grid, base, notice } = world;` ([main.rs](../crates/xix-app/src/main.rs) `XixApp::new`) moves each field into its own variable.
+- `if let Some(base) = self.base.clone()` copies an `Arc` (a pointer and a reference-count bump, not the data). The closure below it can then read `base` while `&mut self.by_state` is borrowed for a checkbox; with `&self.base` the two borrows of `self` would clash.
+
+### Collecting `Result`s
+`reader.get_row_iter(None)?.collect::<Result<Vec<Row>, _>>()` ([processed.rs](../crates/xix-data/src/processed.rs)) turns an iterator of `Result<Row>` into one `Result<Vec<Row>>`. It stops at the first error. The same trick works for `Option`. `parse_variables` in [catalog.rs](../crates/xix-data/src/catalog.rs) collects `Result<VariableInfo>` the same way, inside a `.map(..)`.
+
+### `impl Trait` arguments and generic closures
+`set_borders<G: PartialEq>(&mut self, grid: &Grid, group: impl Fn(CellIdx) -> Option<G>)` ([map_view.rs](../crates/xix-app/src/map_view.rs)) takes any closure that maps a cell to some comparable group. The app passes `|c| base.regions.of(c)`, so `G` is `RegionIdx`. The map view never learns what a region is. `impl Fn(..)` in argument position is shorthand for a generic parameter `F: Fn(..)`.
+
+### Matching on tuples, with guards
+`match (choice, &self.base) { (LayerChoice::Base(i), Some(b)) => .., (LayerChoice::Sim(i), _) if i < self.sim_layers.len() => .., .. }` ([main.rs](../crates/xix-app/src/main.rs) `layer`) matches two values at once. The `if` guard adds a condition to an arm. Arms are tried in order, so the final `_` arm catches what the others don't. `let (Some(r), v) = (region, var.values[c]) else { continue };` in `Regions::aggregate` is the let-else form of the same pattern.
+
+### Enums with explicit values
+`enum Quality { Observed = 0, Interpolated = 1, .. }` ([base.rs](../crates/xix-core/src/base.rs)) pins each variant's number to the code the Python side writes. The reverse direction, `u8 → Quality`, is a `match` returning `Option<Quality>` (`from_code`). Unknown codes become an error instead of a guess.
+
+### Cargo features
+- `parquet = { version = "60", default-features = false, features = ["snap"] }` ([xix-data/Cargo.toml](../crates/xix-data/Cargo.toml)) compiles only the Snappy codec, which pyarrow uses by default, and skips Arrow, async and the other codecs.
+- `toml`'s `preserve_order` feature makes `toml::Table` keep the file's key order. The variable registry is read in the order it is written, and the viewer lists layers that way.
+- Features are additive across the workspace: if any crate enables a feature of a dependency, everyone gets it.
+
+### Reading loosely typed data into structs
+`catalog.rs` reads each TOML entry as a `toml::Value` and then calls `value.try_into()` to get a `#[derive(Deserialize)]` struct. That lets the table key become the variable's `name` field. Fields the struct doesn't mention are ignored, which suits a catalog the Python side also reads. Its strict validation lives in `xixetl check`. `.with_context(|| format!("variable {name}"))` (anyhow) adds where an error happened. The closure means the message is only built on error.
+
+### Test fixtures
+`Path::new(env!("CARGO_MANIFEST_DIR"))` is the crate's folder, fixed at compile time. Tests find fixtures relative to it, whatever the working directory. The tiny Parquet fixture in `crates/xix-data/tests/fixtures/tiny/` is written by the ETL's own code (`uv run python -m xixetl.fixture ...`). A test that needs the user's NHGIS data returns early with a note when the files are missing (`processed_us1850_matches_the_census`).

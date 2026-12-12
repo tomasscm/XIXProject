@@ -20,6 +20,8 @@ pub struct MapView {
     cell_radius_km: f32,
     /// Bounding box of the whole map in km.
     bounds: Rect,
+    /// Border segments in km (e.g. between states), drawn over the cells.
+    borders: Vec<[Pos2; 2]>,
     /// Camera: the km coordinate at the middle of the screen, and the zoom.
     center: Pos2,
     km_per_point: f32,
@@ -66,10 +68,39 @@ impl MapView {
             centers,
             cell_radius_km,
             bounds,
+            borders: Vec::new(),
             center: bounds.center(),
             km_per_point: 1.0,
             needs_fit: true,
         }
+    }
+
+    /// Sets the borders to draw: every cell edge whose two sides have
+    /// different groups. `group` gives a cell's group (e.g. its state); cells
+    /// without one are left out.
+    pub fn set_borders<G: PartialEq>(&mut self, grid: &Grid, group: impl Fn(CellIdx) -> Option<G>) {
+        let project = |ll: LatLng| {
+            let (x, y) = self.projection.project(ll.lat(), ll.lng());
+            Pos2::new(x as f32, y as f32)
+        };
+        let mut borders = Vec::new();
+        for a in grid.indices() {
+            let Some(ga) = group(a) else { continue };
+            // `b > a`: each shared edge once.
+            for &b in grid.neighbors(a).iter().filter(|&&b| b > a) {
+                if group(b).is_some_and(|gb| gb == ga) {
+                    continue;
+                }
+                // The directed edge between two neighbors knows its own
+                // endpoints (sometimes with a bend: more than two points).
+                let Some(edge) = grid.h3(a).edge(grid.h3(b)) else {
+                    continue;
+                };
+                let points: Vec<Pos2> = edge.boundary().iter().map(|&ll| project(ll)).collect();
+                borders.extend(points.windows(2).map(|w| [w[0], w[1]]));
+            }
+        }
+        self.borders = borders;
     }
 
     /// Re-centers the camera on the whole map at the next frame.
@@ -118,13 +149,15 @@ impl MapView {
 
     /// Draws the map filling the available space.
     ///
-    /// `fill` gives each cell's color; `outlines` are drawn on top (hovered and
-    /// selected cells).
+    /// `fill` gives each cell's color; the borders from [`MapView::set_borders`]
+    /// are drawn with `border_stroke` (`Stroke::NONE` hides them); `outlines`
+    /// are drawn on top (hovered and selected cells).
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         grid: &Grid,
         fill: impl Fn(CellIdx) -> Color32,
+        border_stroke: Stroke,
         outlines: &[(CellIdx, Stroke)],
     ) -> MapResponse {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
@@ -186,6 +219,15 @@ impl MapView {
             }
         }
         painter.add(Shape::mesh(mesh));
+
+        if !border_stroke.is_empty() {
+            for &[a, b] in &self.borders {
+                let (a, b) = (self.to_screen(screen, a), self.to_screen(screen, b));
+                if visible.contains(a) || visible.contains(b) {
+                    painter.line_segment([a, b], border_stroke);
+                }
+            }
+        }
 
         for &(idx, stroke) in outlines {
             painter.add(Shape::closed_line(

@@ -8,11 +8,13 @@ How historical and geographic data gets onto the hex map.
 data/raw/<source_id>/...           raw downloads, never in git
         │  etl/xixetl/sources/<source_id>.py  (one adapter per source)
         ▼
-data/interim/<source_id>.parquet   canonical long table per source
-        │  etl/xixetl/merge.py  (priorities, interpolation, provenance)
+data/interim/<scenario>/canonical_<source_id>.parquet   canonical long table per source
+        │  etl/xixetl/merge.py  (priorities, disagreement log, provenance)
         ▼
 data/processed/<scenario>/*.parquet   what the Rust simulation loads (xix-data)
 ```
+
+`uv run xixetl build` runs the whole chain for a scenario ([build.py](../etl/xixetl/build.py)); the scenario's `[data]` table names the processed folder.
 
 - **Spatial key:** the H3 cell id. It is global, so sources for any country plug in the same way.
 - **Variables:** every value uses a name from [`data/catalog/variables.toml`](../data/catalog/variables.toml). Each variable's unit and *kind* decide how it is allocated onto cells:
@@ -61,7 +63,17 @@ At the Options step, choose **State**.
 
 **Extract options:** source tables as **CSV**, with the extra descriptive header row (names are easier to check). Leave time series tables out.
 
-Unzip everything into `data/raw/nhgis_1850/`; the adapter looks for the CSVs and shapefiles inside it. The first extract (`nhgis0001`, December 2026) is there: `1850_cPAX`, `1850_cAg`, `1850_sPAX`, all years of `1850_1959_cFV`, a nominal time-series table, and county/state shapefiles for 1850–1900 on the 2000 TIGER basis. The adapter will accept either boundary basis. Notes:
+Unzip everything into `data/raw/nhgis_1850/`; the adapter searches the folder (subfolders included) for these files, by name pattern:
+
+| File | Used for |
+|---|---|
+| `*_ds10_1850_county.csv` | the county counts (`1850_cPAX`) |
+| `*_ds10_1850_nation.csv` | the published national totals, for the report |
+| `*_ds12_1850_state.csv`, `*_ds12_1850_nation.csv` | state-only tables (`1850_sPAX`) |
+| `*_shapefile_tl2008_us_county_1850.zip` | allocating the 1850 counts |
+| `*_shapefile_tl2008_us_county_1900.zip` | the map's extent and each cell's land area |
+
+`uv run xixetl build` lists any that are missing. The first extracts (December 2026) are there: `1850_cPAX`, `1850_cAg`, `1850_sPAX`, all years of `1850_1959_cFV`, a nominal time-series table, county shapefiles for 1850–1900 on both TIGER bases, state shapefiles, and 1900 places. Notes:
 - County manufacturing tables give capital, employees and output, but not the number of establishments; that exists only at state level.
 - The censuses later than 1850 are for validation (Phase 4 compares a run against 1860). They can wait, or be added now: the same datasets for 1860 plus the 1860 county boundaries.
 
@@ -82,7 +94,7 @@ uv run xixetl check
 ```
 
 ```powershell
-uv run xixetl grid
+uv run xixetl build
 ```
 
 ```powershell
@@ -90,18 +102,51 @@ uv run pytest
 ```
 
 - `check` validates the registry and the catalog.
-- `grid` writes `data/processed/us1850/cells.parquet`.
-- `pytest` runs the tests. One of them checks that Python finds the same 4,388 cells as Rust.
+- `build` turns the raw NHGIS extract into `data/processed/us1850/` (about 50 s; 3 minutes the first time, while it caches simplified boundaries in `data/interim/`). It exits with an error if the checks below fail.
+- `pytest` runs the tests. They use small synthetic shapes and need no downloads.
 
-To compare with the Rust side:
+`build` writes:
+
+| File | Contents |
+|---|---|
+| `cells.parquet` | the map's cells: `cell` (H3 id as an integer), `h3`, `lat`, `lng`, `area_km2`, `region` |
+| `regions.parquet` | `region` (an NHGIS state code such as `G360`), `name` |
+| `values.parquet` | the merged canonical table |
+| `disagreements.csv` | values where two sources disagree (empty while there is one source) |
+| `report.md` | the checks: totals, state totals, coverage, notes on every unit handled specially |
+
+Then, from the repository root, see what the simulation loads:
 
 ```powershell
-cargo run -p xix-cli -- grid --csv data/processed/us1850/cells_rust.csv
+cargo run -p xix-cli --release -- data
 ```
+
+`xixetl grid` still tiles the rough outline (`data/regions/conus_rough.geojson`, into `data/interim/us1850/outline_cells.parquet`); the scenario falls back to that outline when the processed folder is missing.
+
+## How the 1850 layer is built
+
+Adapter: [nhgis_1850.py](../etl/xixetl/sources/nhgis_1850.py); allocators: [allocate.py](../etl/xixetl/allocate.py).
+
+1. **Map extent.** A cell is on the map if its center lies in a county of 1850 or of 1900, inside the contiguous US. Using 1900 too keeps the map fixed for the whole run: it adds 33 cells, mostly the Gadsden Purchase (1853). Each cell's land area is its overlap with the 1900 counties, whose coastlines are clipped to the shore.
+2. **Pieces.** The 1850 county polygons (2008 TIGER basis, simplified to 200 m, in an equal-area projection) are intersected with the cells. Each piece is (county, cell, km²).
+3. **Counts** (population, farms, dollars) are split over a county's pieces by area. Pieces in off-map cells are dropped, and the shares renormalized, so every county's total lands on the map.
+4. **Shares** (water and rail transport) are area-weighted means.
+5. **State-only totals** (manufacturing establishments) are spread over each state's counties by a proxy (manufacturing employment), and marked *imputed*.
+6. **Special units.** A county no cell center falls in (small islands, small Virginia counties) joins its nearest cell whole. A multi-county reporting area with no boundary of its own is spread over its member counties.
+7. **Regions.** Each cell belongs to the 1850 state or territory with the most people in it (people + 0.001 × km², so land decides where nobody was counted). Assigning by land instead put Manhattan's cell in New Jersey.
+8. **Checks.** Cell sums must match the census rows they came from within 0.1%, nationally and by state, or the build fails. The report also compares those rows with NHGIS's published national table, and lists population by majority-assigned state. These two are for information.
+
+In Rust, [processed.rs](../crates/xix-data/src/processed.rs) reads the three Parquet files into `xix_core::base` types, keeping rows for the scenario's start year and whole cells (no settlement). Each value carries its source and quality, which the viewer's inspector shows. A tiny fixture written by the same Python code ([fixture.py](../etl/xixetl/fixture.py), copy in `crates/xix-data/tests/fixtures/tiny/`) keeps the two sides in step.
 
 ## Known gaps (to handle explicitly, not silently)
 - **Native American populations:** largely excluded from the 1850 census ("Indians not taxed"). They need separate estimates.
 - **1890 census:** the population schedules were mostly destroyed by fire. County aggregates survive.
 - **Climate:** WorldClim is modern climatology, so it is flagged as `assumed` for the 19th century.
 - **Municipal finance:** sparse before the 1870 and 1880 wealth, debt and taxation reports.
-- **Map outline:** `data/regions/conus_rough.geojson` is a hand-traced placeholder (about 20–50 km accuracy). Phase 1 replaces it with the 1850 NHGIS state and territory boundaries.
+- **Unenumerated land:** 720 cells (the Unorganized Territory) and large parts of Utah and New Mexico have no census values. They show as *no data*, not zero.
+- **Lost returns:** the 1850 returns for Contra Costa, San Francisco and Santa Clara (California) are lost, as are El Paso (Texas) and Ringgold (Iowa). California's 1852 state census could fill San Francisco (see the backlog).
+- **Uniform spreading:** area allocation spreads a county evenly, so a frontier county the size of a state (Oregon Territory's) looks thinly settled everywhere. Dasymetric allocation (by soils, rivers, places) is in the backlog.
+- **Small states:** with whole cells assigned to one state, states a few cells wide gain or lose people at their borders: New Jersey −30%, Rhode Island −12.5%, and DC is a single cell holding 68,102 people against 51,687 counted. Cell values are exact; only the by-state view is affected.
+- **Off-map slivers:** about 1.5% of the counties' land lies in coastal cells whose centers are in water. Its share of each county's counts is moved to the county's on-map pieces.
+- **The published national table** caps farm value at 2,147,483,647 (a 32-bit overflow; the county rows sum to $3,271,575,445) and differs slightly from the county rows elsewhere (foreign-born −0.21%, manufacturing output +0.96%). The build uses the county rows.
+- **Map outline:** `data/regions/conus_rough.geojson` is a hand-traced placeholder (about 20–50 km accuracy), used only without processed data.

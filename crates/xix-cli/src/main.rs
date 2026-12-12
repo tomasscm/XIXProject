@@ -1,6 +1,7 @@
 //! `xix`: the headless command-line runner.
 //!
 //! - `xix grid` inspects a scenario's hex grid.
+//! - `xix data` summarizes the base data loaded for the start date.
 //! - `xix run` simulates a scenario without the UI (for now the Phase 2 toy
 //!   economy) and can write the results to CSV.
 
@@ -8,11 +9,12 @@ use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
+use xix_core::base::{Quality, RegionIdx, VarKind};
 use xix_core::demo::Demo;
 use xix_core::{Date, Flow, Money, Sim};
-use xix_data::Scenario;
+use xix_data::{Scenario, World};
 
 #[derive(Parser)]
 #[command(name = "xix", version, about = "XIX simulation command-line tools")]
@@ -31,6 +33,15 @@ enum Command {
         /// Also write one row per cell (H3 id, center, area, neighbors) to this CSV file.
         #[arg(long)]
         csv: Option<PathBuf>,
+    },
+    /// Summarize the base data loaded for a scenario's start date.
+    Data {
+        /// Scenario file.
+        #[arg(long, default_value = "scenarios/us1850.toml")]
+        scenario: PathBuf,
+        /// Also list this variable by region (state), largest first.
+        #[arg(long, default_value = "pop_total")]
+        variable: String,
     },
     /// Simulate a scenario without the UI (Phase 2: the toy economy).
     Run {
@@ -53,6 +64,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Grid { scenario, csv } => grid(scenario, csv),
+        Command::Data { scenario, variable } => data(scenario, &variable),
         Command::Run {
             scenario,
             years,
@@ -70,7 +82,8 @@ fn run(
 ) -> Result<()> {
     let scenario = Scenario::load(&scenario_path)?;
     let setup_started = Instant::now();
-    let mut sim = scenario.build_demo()?;
+    let world = load_world(&scenario)?;
+    let mut sim = scenario.build_demo(&world)?;
     let setup = setup_started.elapsed();
     if let Some(n) = check_every {
         sim.check_every = n;
@@ -82,8 +95,13 @@ fn run(
         start.day(),
     )?;
 
+    let population = if world.base.is_some() {
+        "households placed by the 1850 census"
+    } else {
+        "synthetic population"
+    };
     println!(
-        "{}: toy economy (synthetic population, not calibrated)",
+        "{}: toy economy ({population}, not calibrated)",
         scenario.name
     );
     println!(
@@ -205,7 +223,8 @@ fn print_flow_matrix(sim: &Sim<Demo>) {
 fn grid(scenario_path: PathBuf, csv: Option<PathBuf>) -> Result<()> {
     let scenario = Scenario::load(&scenario_path)?;
     let started = Instant::now();
-    let grid = scenario.build_grid()?;
+    let world = load_world(&scenario)?;
+    let grid = &world.grid;
     let elapsed = started.elapsed();
 
     let areas: Vec<f64> = grid.indices().map(|i| grid.area_km2(i)).collect();
@@ -218,13 +237,19 @@ fn grid(scenario_path: PathBuf, csv: Option<PathBuf>) -> Result<()> {
     let pentagons = grid.indices().filter(|&i| grid.h3(i).is_pentagon()).count();
 
     println!("{}", scenario.name);
+    let from = if world.base.is_some() {
+        "processed data (land in 1850 or 1900 counties)"
+    } else {
+        "the rough outline"
+    };
+    println!("  cells from      {from}");
     println!("  resolution      {}", grid.resolution());
     println!("  cells           {}", grid.len());
     println!("  total area      {:.0} km²", grid.total_area_km2());
     println!("  cell area       {min:.0} – {max:.0} km²");
     println!("  edge cells      {edge_cells} (fewer than 6 neighbors in the grid)");
     println!("  pentagons       {pentagons}");
-    println!("  built in        {:.1} ms", elapsed.as_secs_f64() * 1000.0);
+    println!("  loaded in       {:.1} ms", elapsed.as_secs_f64() * 1000.0);
 
     if let Some(path) = csv {
         let file =
@@ -247,4 +272,119 @@ fn grid(scenario_path: PathBuf, csv: Option<PathBuf>) -> Result<()> {
         println!("  wrote           {}", path.display());
     }
     Ok(())
+}
+
+/// Loads the map and base data, printing why base data is missing if the
+/// scenario expects some.
+fn load_world(scenario: &Scenario) -> Result<World> {
+    let world = scenario.load_world()?;
+    if let Some(notice) = &world.notice {
+        eprintln!("note: {notice}");
+    }
+    Ok(world)
+}
+
+fn data(scenario_path: PathBuf, variable: &str) -> Result<()> {
+    let scenario = Scenario::load(&scenario_path)?;
+    let started = Instant::now();
+    let world = load_world(&scenario)?;
+    let elapsed = started.elapsed();
+    let base = world
+        .base
+        .as_ref()
+        .ok_or_else(|| anyhow!("no base data for this scenario"))?;
+    let cells = &base.cells;
+    println!(
+        "{}: {} cells, {} variables for {} (loaded in {:.0} ms)",
+        scenario.name,
+        cells.n_cells(),
+        cells.variables().len(),
+        cells.year(),
+        elapsed.as_secs_f64() * 1000.0
+    );
+    println!();
+    println!(
+        "{:<28} {:>18} {:<12} {:>7}  quality",
+        "variable", "total or mean", "unit", "cells"
+    );
+    for var in cells.variables() {
+        let info = &var.info;
+        let summary = match info.kind {
+            VarKind::Extensive => var.total(),
+            // A weighted mean over the whole map: one region holding every cell.
+            _ => weighted_mean(&var.values, cells.weights(var)),
+        };
+        let mut qualities: Vec<Quality> =
+            var.provenance.iter().flatten().map(|p| p.quality).collect();
+        qualities.sort();
+        qualities.dedup();
+        let quality: Vec<&str> = qualities.iter().map(|q| q.label()).collect();
+        println!(
+            "{:<28} {:>18} {:<12} {:>7}  {}",
+            info.label,
+            number(summary, info.kind),
+            info.unit,
+            var.cells_with_data(),
+            quality.join(", ")
+        );
+    }
+
+    let var = cells
+        .get(variable)
+        .ok_or_else(|| anyhow!("no data for variable {variable:?}"))?;
+    let values = base.regions.aggregate(cells, var);
+    let counts = base.regions.cell_counts();
+    let mut rows: Vec<_> = base.regions.iter().collect();
+    // Largest first; regions without data (NaN) last.
+    let key = |r: RegionIdx| {
+        let v = values[r.index()];
+        if v.is_nan() { f64::NEG_INFINITY } else { v }
+    };
+    rows.sort_by(|a, b| key(b.0).total_cmp(&key(a.0)));
+    println!();
+    println!("{} by region ({}):", var.info.label, var.info.unit);
+    for (idx, region) in rows {
+        let v = values[idx.index()];
+        let shown = if v.is_nan() {
+            "–".to_owned()
+        } else {
+            number(v, var.info.kind)
+        };
+        println!(
+            "  {:<28} {:>16}  {:>4} cells",
+            region.name,
+            shown,
+            counts[idx.index()]
+        );
+    }
+    Ok(())
+}
+
+fn weighted_mean(values: &[f64], weights: Option<&[f64]>) -> f64 {
+    let (mut sum, mut weight) = (0.0, 0.0);
+    for (i, &v) in values.iter().enumerate() {
+        let w = weights.map_or(1.0, |w| w[i]);
+        if !v.is_nan() && !w.is_nan() {
+            sum += v * w;
+            weight += w;
+        }
+    }
+    sum / weight
+}
+
+/// Totals as whole numbers with thousands separators (`1,234,568`); means
+/// and shares with three decimals.
+fn number(v: f64, kind: VarKind) -> String {
+    if kind != VarKind::Extensive {
+        return format!("{v:.3}");
+    }
+    let digits = format!("{:.0}", v.abs());
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if v < 0.0 { format!("-{out}") } else { out }
 }

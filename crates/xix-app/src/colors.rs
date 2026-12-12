@@ -41,6 +41,16 @@ pub fn sequential(t: f32, dark_mode: bool) -> Color32 {
     Color32::from_rgb(mix(r0, r1), mix(g0, g1), mix(b0, b1))
 }
 
+/// Cells with no data: a neutral gray, clearly off the blue ramp at both
+/// ends, so "not counted" never reads as "zero".
+pub fn no_data(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(0x4a, 0x4a, 0x4a)
+    } else {
+        Color32::from_rgb(0xd6, 0xd6, 0xd6)
+    }
+}
+
 /// Categorical palette (dataviz reference, slots 1–8), for telling series
 /// apart. Assigned in fixed order, never cycled into new hues.
 const CATEGORICAL_LIGHT: [Color32; 8] = [

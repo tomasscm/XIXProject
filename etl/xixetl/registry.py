@@ -19,6 +19,7 @@ ACCESS = {"registration", "direct", "request"}
 @dataclass(frozen=True)
 class Variable:
     name: str
+    label: str
     unit: str
     kind: str
     description: str

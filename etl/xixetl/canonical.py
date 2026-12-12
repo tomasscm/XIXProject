@@ -15,10 +15,16 @@ import pyarrow as pa
 class Quality(IntEnum):
     """How a value was obtained, best first."""
 
-    OBSERVED = 0  # read from the source for this place and year
-    INTERPOLATED = 1  # between observed years, or allocated from a coarser unit
-    IMPUTED = 2  # estimated from other variables or neighboring places
-    ASSUMED = 3  # a stand-in (e.g. modern climate for 1850)
+    #: From the source for this year, at its finest unit (e.g. a county),
+    #: allocated to cells by area overlap.
+    OBSERVED = 0
+    #: Between observed years.
+    INTERPOLATED = 1
+    #: Estimated from other variables: a coarser total (e.g. a state's) spread
+    #: by a proxy, or a value from neighboring places.
+    IMPUTED = 2
+    #: A stand-in (e.g. modern climate for 1850).
+    ASSUMED = 3
 
 
 SCHEMA = pa.schema(

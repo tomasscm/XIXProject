@@ -53,7 +53,8 @@ XIXProject/
       sim.rs        # Kernel, Model trait, system schedule, daily step
       recorder.rs   # daily time series of indicators
       demo.rs       # Phase 2 toy economy (temporary; replaced in Phase 3)
-      grid.rs       # CellIdx <-> h3o CellIndex, neighbors, regions
+      grid.rs       # CellIdx <-> h3o CellIndex, neighbors
+      base.rs       # base data: per-cell values with provenance, regions, aggregation
       projection.rs # map projections (Albers equal-area) for drawing and picking
       geography.rs  # static geography, depleting stocks, weather/seasons, disease ecology
       settlement.rs # sub-cell settlements (shares of land/pop/producers)
@@ -71,12 +72,12 @@ XIXProject/
       institutions/ # jurisdictions, control graph, rule statements, compiled params
       politics/     # action situations, groups, power, veto/pivots, movements, conflict
       stats.rs      # aggregation, mobility, flow of funds, complexity (ECI), dispersion
-    xix-data/   # content TOML + processed Parquet -> World; writes run outputs
+    xix-data/   # scenario + catalog TOML, processed Parquet -> World; writes run outputs
     xix-cli/    # headless runs and parameter sweeps
     xix-app/    # eframe UI
   content/  scenarios/  etl/  data/  docs/   # DESIGN.md, DATA.md, rust-notes.md, BACKLOG.md
 ```
-**Map:** H3 resolution 4 (about 1,770 km² per cell; roughly 4,500 cells for the contiguous US). Settlements give detail below cell level. Adaptive H3 refinement is possible later (cities, battlefields). The UI uses a US Albers Equal-Area projection with cell meshes cached.
+**Map:** H3 resolution 4 (about 1,770 km² per cell; 4,265 cells for the contiguous US: land in the 1850 or 1900 counties). Settlements give detail below cell level. Adaptive H3 refinement is possible later (cities, battlefields). The UI uses a US Albers Equal-Area projection with cell meshes cached.
 
 ## Time and scheduling
 - **One tick = one day.** Systems declare a cadence: daily, every N days, seasonal (crop windows by climate) or yearly on a date. Discrete events (elections, sessions, court terms, bank runs, battles) sit on a date-keyed queue.
@@ -307,13 +308,21 @@ Households use bounded-rational **multi-stage budgeting** over a **nested, non-h
 - **Validation:** later censuses, MeasuringWorth, Friedman–Schwartz.
 - **Access:** NHGIS and IPUMS require the **user's** free accounts and acceptance of their terms; the user downloads those extracts. Claude asks before any other download.
 
+### The data layer as built (Phase 1)
+- **One source so far:** the NHGIS 1850 county tables (`1850_cPAX`) and state tables (`1850_sPAX`), with the 2008-basis county boundaries of 1850 and 1900. 19 variables reach the map: population by status, sex, nativity and urban residence; farms, improved acres and farm value; home manufactures; manufacturing capital, employment, output and establishments; water and rail transport. Method, checks and caveats: [DATA.md](DATA.md).
+- **The cell list is data.** `xixetl build` decides which cells exist (`cells.parquet`), and Rust builds its `Grid` from that list (`Grid::from_cells`), so both sides agree by construction. Without the processed folder the scenario falls back to the rough outline, with a notice.
+- **Allocation:** area shares of county-by-cell pieces, renormalized over on-map pieces so totals are preserved; state-only totals spread by a proxy (*imputed*). Cell sums match the census rows exactly (0.0000% gap, nationally and in every state).
+- **Base data in Rust** (`xix_core::base`): `CellData` holds one `CellVariable` per variable, `values: Vec<f64>` indexed by `CellIdx` (NaN = no data) beside `provenance: Vec<Option<Provenance>>` (source index + quality). `Regions` is a partition of cells (each 1850 state or territory, by population majority) with `aggregate`: sums for extensive variables, weighted means for the rest (weight `"area"` = land area). `xix-data::processed` fills them from Parquet; `xix-core` stays free of file I/O.
+- **World:** `Scenario::load_world()` returns the grid, the optional `BaseData` and a notice. The toy economy places its households by free population (white + free colored: enslaved people held no money) and skips empty cells; its producers trade only with neighboring cells that have households, since a producer without workers would absorb money and never pay it out.
+- **Viewer:** a *Census 1850* layer group (counts as densities per km² of land on a log scale; shares as they are), a *By state* toggle, state borders drawn along cell edges between regions, a no-data color, an inspector listing every census value with its quality and source, and a states table. `xix data` prints the same summary in the terminal.
+
 ## Phases (each ends runnable; v1 first, depth later)
 - **Phase 0: Foundations.** *(done)*
   - Install the tools above (with OK); `git init` and `.gitignore`.
   - Create the 4-crate workspace; fmt/clippy/test; bacon.
   - H3 res-4 grid for the US; the app draws the map with pan, zoom and hover.
   - ETL skeleton (uv, registry, catalog).
-- **Phase 1: Geography and the 1850 data layer.** Adapters, allocators and merge produce Parquet. Load into `World`. UI: layers, inspector with provenance, state aggregation.
+- **Phase 1: Geography and the 1850 data layer.** *(done: NHGIS 1850; see "The data layer as built")* Adapters, allocators and merge produce Parquet. Load into `World`. UI: layers, inspector with provenance, state aggregation.
 - **Phase 2: Kernel.** *(done, with a toy economy standing in for Phase 3)* Calendar, synchronous and staggered scheduler, event queue, RNG streams, `ParticleSet`, multi-jurisdiction ledger with invariants, recorder, CLI, background sim thread with play/pause/speed. Leave room for mobile entities (armies, ships).
 - **Phase 3: Aspatial economy v1 (one "island").**
   - Product tree, aggregation compiler and a coarse first cut (about 30–40 goods).

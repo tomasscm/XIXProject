@@ -93,6 +93,9 @@ pub enum SimError {
     Cadence(#[from] CadenceError),
     #[error(transparent)]
     Recorder(#[from] RecorderError),
+    /// The model cannot be set up from the inputs it was given.
+    #[error("setup: {0}")]
+    Setup(String),
     #[error("{what} on {date}: {source}")]
     During {
         what: String,
