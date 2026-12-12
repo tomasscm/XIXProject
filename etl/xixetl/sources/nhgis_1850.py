@@ -54,6 +54,7 @@ from ..allocate import (
     overlay_pieces,
 )
 from ..canonical import SCHEMA, Quality
+from ..names import cell_names, unit_label
 from .base import SourceAdapter
 
 YEAR = 1850
@@ -109,6 +110,21 @@ OUTSIDE = "OUTSIDE"
 OUTSIDE_NAME = "Not US territory in 1850"
 
 
+def region_kind(region: str, name: str) -> str:
+    """What a region was in 1850, for the political map: ``state``,
+    ``territory``, ``district`` (of Columbia), ``unorganized`` (US land with
+    no territorial government) or ``foreign``."""
+    if region == OUTSIDE:
+        return "foreign"
+    if name.startswith("Unorganized"):
+        return "unorganized"
+    if name.endswith("Territory"):
+        return "territory"
+    if name.startswith("District of Columbia"):
+        return "district"
+    return "state"
+
+
 class Nhgis1850(SourceAdapter):
     source_id = "nhgis_1850"
 
@@ -121,6 +137,8 @@ class Nhgis1850(SourceAdapter):
         #: Filled by `to_canonical`: cell -> region id, and region id -> name.
         self.cell_regions: pd.Series | None = None
         self.region_names: dict[str, str] = {}
+        self.cell_names: pd.Series | None = None
+        self.cell_also: pd.Series | None = None
         #: Filled by `to_canonical`: allocated totals by state, for validation.
         self.state_allocated: pd.DataFrame | None = None
         self._table: pd.DataFrame | None = None
@@ -190,6 +208,11 @@ class Nhgis1850(SourceAdapter):
         return out
 
     # --- Boundaries ---------------------------------------------------------
+
+    def land(self) -> gpd.GeoDataFrame:
+        """Land: the counties of the last extent year, which cover every
+        cell (and give ``land_area_km2``)."""
+        return self.counties(EXTENT_YEARS[-1])
 
     def counties(self, year: int) -> gpd.GeoDataFrame:
         """Simplified county polygons for ``year``, contiguous US only.
@@ -275,7 +298,8 @@ class Nhgis1850(SourceAdapter):
 
         # Land area comes from the latest extent year, which covers every cell.
         land_units = self.counties(EXTENT_YEARS[-1])
-        land = overlay_pieces(land_units, hexes).groupby("cell")["km2"].sum()
+        land_pieces = overlay_pieces(land_units, hexes)
+        land = land_pieces.groupby("cell")["km2"].sum()
         observed.append(pd.DataFrame({"cell": land.index, "variable": "land_area_km2", "value": land.to_numpy()}))
 
         # Region: the state with the most people in the cell; land breaks ties
@@ -287,6 +311,16 @@ class Nhgis1850(SourceAdapter):
         self.cell_regions = regions.fillna(OUTSIDE)
         self.region_names = dict(zip(counties["state"], counties["state_name"], strict=True))
         self.region_names[OUTSIDE] = OUTSIDE_NAME
+
+        # Names: the county with the most people in the cell. A reporting
+        # area's pieces count for the member county they lie in.
+        named = weighted.assign(unit=weighted["name_unit"].fillna(weighted["unit"]))
+        labels = counties.set_index("unit").apply(lambda c: unit_label(c["name"], c["state_name"]), axis=1)
+        later_labels = land_units.set_index("unit").apply(lambda c: unit_label(c["name"], c["state_name"]), axis=1)
+        same_state = named["unit"].str[:4] == named["cell"].map(self.cell_regions)
+        names, also = cell_names(named, labels, land_pieces, later_labels, eligible=same_state)
+        self.cell_names = names.reindex(hexes["cell"].to_numpy())
+        self.cell_also = also.reindex(hexes["cell"].to_numpy())
 
         # The same allocators, totalled by each piece's state instead of its
         # cell: a check that nothing was lost or counted twice on the way.
@@ -321,12 +355,13 @@ class Nhgis1850(SourceAdapter):
             if found.empty:
                 self.notes.append(f"Reporting area {row['COUNTY']} ({row['STATE']}): no member counties found; dropped.")
                 continue
-            extra.append(found.assign(unit=unit))
+            # `name_unit` keeps the member county, for cell names.
+            extra.append(found.assign(unit=unit, name_unit=found["unit"]))
             missing = sorted(set(names) - set(same_state.loc[members, "COUNTY"]))
             note = f"Reporting area {row['COUNTY'].replace(MULTI_COUNTY, '').strip()} ({row['STATE']}): spread over"
             note += f" {', '.join(same_state.loc[members, 'COUNTY'])}"
             self.notes.append(note + (f"; not found: {', '.join(missing)}." if missing else "."))
-        return pd.concat([pieces, *extra], ignore_index=True)
+        return pd.concat([pieces.assign(name_unit=None), *extra], ignore_index=True)
 
     def _note_gaps(self, table, counties, orphans):
         """Report lines on units with boundaries but no data, and vice versa."""

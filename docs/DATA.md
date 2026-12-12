@@ -35,6 +35,10 @@ data/processed/<scenario>/*.parquet   what the Rust simulation loads (xix-data)
 
 The exact tables and fields for each source are written into the catalog as its adapter is built (Phase 1).
 
+### ETOPO 2022 relief (`data/raw/etopo/`)
+
+`direct`, public domain. One file, downloaded December 2026: `ETOPO_2022_v1_60s_N90W180_surface.tif` (444 MB) from [NOAA NCEI](https://www.ngdc.noaa.gov/mgg/global/relief/ETOPO2022/data/60s/60s_surface_elev_gtif/). It is a single global grid of 1-arc-minute pixels (about 1.85 km north–south), meters above sea level, sea floor negative. The finer 30-second version (1.5 GB) would add nothing at our cell sizes. The build skips terrain, with a note in the report, if the file is missing.
+
 ### NHGIS 1850 extract (`data/raw/nhgis_1850/`)
 
 In the [Data Finder](https://data2.nhgis.org/main), set the Years filter to **1850**, then add these to the Data Cart. Dataset codes start with `c` for county-level and `s` for state-level tables.
@@ -102,15 +106,15 @@ uv run pytest
 ```
 
 - `check` validates the registry and the catalog.
-- `build` turns the raw NHGIS extract into `data/processed/us1850/` (about 50 s; 3 minutes the first time, while it caches simplified boundaries in `data/interim/`). It exits with an error if the checks below fail.
+- `build` turns the raw NHGIS extract and the ETOPO grid into `data/processed/us1850/` (about 45 s; 3 minutes the first time, while it caches simplified boundaries in `data/interim/`). It exits with an error if the checks below fail.
 - `pytest` runs the tests. They use small synthetic shapes and need no downloads.
 
 `build` writes:
 
 | File | Contents |
 |---|---|
-| `cells.parquet` | the map's cells: `cell` (H3 id as an integer), `h3`, `lat`, `lng`, `area_km2`, `region` |
-| `regions.parquet` | `region` (an NHGIS state code such as `G360`), `name` |
+| `cells.parquet` | the map's cells: `cell` (H3 id as an integer), `h3`, `lat`, `lng`, `area_km2`, `region`, `name` (display name), `also` (other counties, separated by `; `) |
+| `regions.parquet` | `region` (an NHGIS state code such as `G360`), `name`, `kind` (`state`, `territory`, `district`, `unorganized`, `foreign`) |
 | `values.parquet` | the merged canonical table |
 | `disagreements.csv` | values where two sources disagree (empty while there is one source) |
 | `report.md` | the checks: totals, state totals, coverage, notes on every unit handled specially |
@@ -120,6 +124,8 @@ Then, from the repository root, see what the simulation loads:
 ```powershell
 cargo run -p xix-cli --release -- data
 ```
+
+For the resolution-5 variant, `uv run xixetl build --scenario ../scenarios/us1850_r5.toml` (about 70 s) writes `data/processed/us1850_r5/`.
 
 `xixetl grid` still tiles the rough outline (`data/regions/conus_rough.geojson`, into `data/interim/us1850/outline_cells.parquet`); the scenario falls back to that outline when the processed folder is missing.
 
@@ -134,7 +140,17 @@ Adapter: [nhgis_1850.py](../etl/xixetl/sources/nhgis_1850.py); allocators: [allo
 5. **State-only totals** (manufacturing establishments) are spread over each state's counties by a proxy (manufacturing employment), and marked *imputed*.
 6. **Special units.** A county no cell center falls in (small islands, small Virginia counties) joins its nearest cell whole. A multi-county reporting area with no boundary of its own is spread over its member counties.
 7. **Regions.** Each cell belongs to the 1850 state or territory with the most people in it (people + 0.001 × km², so land decides where nobody was counted). Assigning by land instead put Manhattan's cell in New Jersey.
-8. **Checks.** Cell sums must match the census rows they came from within 0.1%, nationally and by state, or the build fails. The report also compares those rows with NHGIS's published national table, and lists population by majority-assigned state. These two are for information.
+8. **Names** ([names.py](../etl/xixetl/names.py)). A cell is named after the county with the most people in it (same weight as for regions), among the counties of its own state, so a cell shown as Illinois isn't called "St Louis County". Louisiana's are parishes; names that say what they are ("Washington City", "Cherokee Nation") stay as they are. Other counties holding at least a tenth of the cell are listed as `also`. Cells with no county in 1850, or only "Unorganized", take the 1900 county with the most land, marked "(as of 1900)": 1,280 of 4,265. Names are for display; nothing keys on them.
+9. **Checks.** Cell sums must match the census rows they came from within 0.1%, nationally and by state, or the build fails. The report also compares those rows with NHGIS's published national table, and lists population by majority-assigned state. These two are for information.
+
+## How the terrain layer is built
+
+Adapter: [etopo.py](../etl/xixetl/sources/etopo.py). For each cell, over the ETOPO pixels whose centers lie in the cell and on land (inside a 1900 county, so lakes and the sea are left out, and Death Valley is kept):
+
+- `elevation_mean_m`: the mean elevation;
+- `ruggedness_m`: the mean of Riley's terrain ruggedness index, each pixel's mean absolute difference to its eight neighbors, counting land neighbors only (otherwise a coast would look rugged where the sea floor drops away).
+
+Pixels are assigned to cells by rasterizing the cell polygons onto the grid (a res-4 cell holds ~700 pixels). A cell with no land pixel falls back to its pixels above sea level. The terrain is today's, a fine stand-in for 1850 at this scale, so values are marked *observed*. Results: elevation runs from −34 m (the Salton Sink, then in San Diego County) to 3,439 m in the Colorado Rockies; ruggedness from 0.1 m on the Gulf coast to 304 m.
 
 In Rust, [processed.rs](../crates/xix-data/src/processed.rs) reads the three Parquet files into `xix_core::base` types, keeping rows for the scenario's start year and whole cells (no settlement). Each value carries its source and quality, which the viewer's inspector shows. A tiny fixture written by the same Python code ([fixture.py](../etl/xixetl/fixture.py), copy in `crates/xix-data/tests/fixtures/tiny/`) keeps the two sides in step.
 

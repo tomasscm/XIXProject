@@ -5,12 +5,14 @@ Steps:
 1. pick the map's cells from the boundary source (cells on land in any year
    of the scenario);
 2. run each source adapter, producing canonical long tables
-   (``data/interim/<scenario>/canonical_<source>.parquet``);
+   (``data/interim/<scenario>/canonical_<source>.parquet``). The census
+   adapter is required; others (terrain) are skipped, with a note in the
+   report, when their raw files are missing;
 3. merge them by source priority, logging disagreements;
 4. write the processed folder named in the scenario's ``[data]`` table:
 
-   ``cells.parquet``    cell, h3, lat, lng, area_km2, region
-   ``regions.parquet``  region, name
+   ``cells.parquet``    cell, h3, lat, lng, area_km2, region, name, also
+   ``regions.parquet``  region, name, kind
    ``values.parquet``   the merged canonical table
    ``disagreements.csv``
    ``report.md``        checks against published totals
@@ -35,7 +37,8 @@ from .canonical import validate
 from .grid import cells_table
 from .merge import merge
 from .registry import load_sources, load_variables
-from .sources.nhgis_1850 import Nhgis1850
+from .sources.etopo import Etopo
+from .sources.nhgis_1850 import Nhgis1850, region_kind
 
 #: Largest relative gap allowed between cell sums and the input rows.
 TOLERANCE = 0.001
@@ -83,38 +86,69 @@ def build(scenario_path: Path, out_dir: Path | None = None, adapter: Nhgis1850 |
     # 1. Cells.
     cells = cells_table(adapter.extent_cells(resolution))
 
-    # 2. Adapters. (One for now; each new source adds a line here.)
-    canonical = adapter.to_canonical(cells, year)
-    validate(canonical, set(variables), set(sources))
+    # 2. Adapters: the census first (it also names the cells and their
+    # states), then the optional ones.
     interim.mkdir(parents=True, exist_ok=True)
-    pq.write_table(canonical, interim / f"canonical_{adapter.source_id}.parquet")
+    canonicals = []
+    skipped = []
+    optional = [Etopo(land=adapter.land().to_crs(4326).geometry)]
+    for source in [adapter, *optional]:
+        missing = source.check_raw_files()
+        if missing:
+            skipped.append(f"- `{source.source_id}`: skipped, missing {', '.join(missing)}")
+            continue
+        table = source.to_canonical(cells, year)
+        validate(table, set(variables), set(sources))
+        pq.write_table(table, interim / f"canonical_{source.source_id}.parquet")
+        canonicals.append(table)
 
     # 3. Merge.
-    merged, disagreements = merge([canonical], sources)
+    merged, disagreements = merge(canonicals, sources)
 
     # 4. Processed files.
-    cells = write_processed(out_dir, cells, adapter.cell_regions, adapter.region_names, merged)
+    cells = write_processed(
+        out_dir,
+        cells,
+        adapter.cell_regions,
+        adapter.region_names,
+        merged,
+        names=adapter.cell_names,
+        also=adapter.cell_also,
+    )
     disagreements.to_csv(out_dir / "disagreements.csv", index=False)
 
     # 5. Checks.
     report, ok = check_report(adapter, merged, cells, variables, scenario_path)
+    if skipped:
+        report += "\n## Sources skipped\n\n" + "\n".join(skipped) + "\n"
     (out_dir / "report.md").write_text(report, encoding="utf-8")
     return BuildResult(out_dir, cells.num_rows, merged.num_rows, report, ok)
 
 
 def write_processed(
-    out_dir: Path, cells: pa.Table, cell_regions: pd.Series, region_names: dict[str, str], values: pa.Table
+    out_dir: Path,
+    cells: pa.Table,
+    cell_regions: pd.Series,
+    region_names: dict[str, str],
+    values: pa.Table,
+    names: pd.Series | None = None,
+    also: pd.Series | None = None,
 ) -> pa.Table:
     """Writes ``cells``, ``regions`` and ``values.parquet``: what the Rust side
     reads (``crates/xix-data/src/processed.rs``). ``cell_regions`` maps cell ids
-    to region ids. Returns the cells table with its ``region`` column."""
-    regions = cell_regions.reindex(cells.column("cell").to_numpy()).to_numpy()
-    cells = cells.append_column("region", pa.array(regions, pa.string()))
-    ids = sorted(region_names)
+    to region ids; ``names`` and ``also`` map them to display names (see
+    ``xixetl.names``). Returns the cells table with its added columns."""
+    ids = cells.column("cell").to_numpy()
+    cells = cells.append_column("region", pa.array(cell_regions.reindex(ids).to_numpy(), pa.string()))
+    for column, series in [("name", names), ("also", also)]:
+        texts = series.reindex(ids) if series is not None else pd.Series([None] * len(ids))
+        cells = cells.append_column(column, pa.array(texts.where(texts.notna(), None).tolist(), pa.string()))
+    region_ids = sorted(region_names)
     region_table = pa.table(
         {
-            "region": pa.array(ids, pa.string()),
-            "name": pa.array([region_names[r] for r in ids], pa.string()),
+            "region": pa.array(region_ids, pa.string()),
+            "name": pa.array([region_names[r] for r in region_ids], pa.string()),
+            "kind": pa.array([region_kind(r, region_names[r]) for r in region_ids], pa.string()),
         }
     )
     out_dir.mkdir(parents=True, exist_ok=True)

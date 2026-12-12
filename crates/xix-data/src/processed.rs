@@ -1,13 +1,14 @@
 //! Loading the processed folder written by `uv run xixetl build`:
 //!
-//! - `cells.parquet`: the map's cells (`cell` as a u64 H3 id) and the region
-//!   each belongs to (`region`);
-//! - `regions.parquet`: region ids and names;
+//! - `cells.parquet`: the map's cells (`cell` as a u64 H3 id), the region
+//!   each belongs to (`region`), and display names (`name`, `also`);
+//! - `regions.parquet`: region ids, names and kinds (`state`, `territory`…);
 //! - `values.parquet`: one row per (cell, year, variable) with the value, its
 //!   source and its quality: the ETL's canonical long table, merged.
 //!
 //! The cell list defines the grid, so the Rust and Python sides always agree
-//! on which cells exist.
+//! on which cells exist. Names and kinds are optional, so folders built
+//! before they existed still load (kinds are then guessed from names).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -16,7 +17,9 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::{Field, Row, RowAccessor};
-use xix_core::base::{BaseData, CellData, Quality, Region, RegionIdx, Regions};
+use xix_core::base::{
+    BaseData, CellData, CellNames, Quality, Region, RegionIdx, RegionKind, Regions,
+};
 use xix_core::h3o::CellIndex;
 use xix_core::{CellIdx, Grid};
 
@@ -42,17 +45,27 @@ pub fn load(dir: &Path, catalog_dir: &Path, year: i32) -> Result<Processed> {
     // Regions, and each cell's region.
     let table = Table::read(&dir.join("regions.parquet"))?;
     let (id_col, name_col) = (table.col("region")?, table.col("name")?);
+    let kind_col = table.optional_col("kind");
     let mut regions = Vec::new();
     let mut region_idx = HashMap::new();
     for row in &table.rows {
         let id = row.get_string(id_col)?.clone();
+        let name = row.get_string(name_col)?.clone();
+        // `Option::map` + `transpose`: an `Option<Result<_>>` becomes a
+        // `Result<Option<_>>`, so `?` can stop on a bad kind.
+        let kind = kind_col
+            .and_then(|c| optional_string(row, c))
+            .map(|code| {
+                RegionKind::parse(code).ok_or_else(|| anyhow!("unknown region kind {code:?}"))
+            })
+            .transpose()?
+            .unwrap_or_else(|| RegionKind::guess(&name));
         region_idx.insert(id.clone(), RegionIdx(regions.len() as u16));
-        regions.push(Region {
-            id,
-            name: row.get_string(name_col)?.clone(),
-        });
+        regions.push(Region { id, name, kind });
     }
+    let (name_col, also_col) = (cells.optional_col("name"), cells.optional_col("also"));
     let mut cell_region = vec![None; grid.len()];
+    let mut names = CellNames::new(grid.len());
     for row in &cells.rows {
         let idx = grid_idx(&grid, row.get_ulong(cell_col)?)?;
         if let Some(id) = optional_string(row, region_col) {
@@ -60,6 +73,10 @@ pub fn load(dir: &Path, catalog_dir: &Path, year: i32) -> Result<Processed> {
                 .get(id)
                 .ok_or_else(|| anyhow!("cells.parquet: unknown region {id:?}"))?;
             cell_region[idx.index()] = Some(*r);
+        }
+        if let Some(name) = name_col.and_then(|c| optional_string(row, c)) {
+            let also = also_col.and_then(|c| optional_string(row, c)).unwrap_or("");
+            names.set(idx, name, also);
         }
     }
 
@@ -111,6 +128,7 @@ pub fn load(dir: &Path, catalog_dir: &Path, year: i32) -> Result<Processed> {
         base: BaseData {
             cells: data,
             regions: Regions::new(regions, cell_region),
+            names,
         },
     })
 }
@@ -148,6 +166,11 @@ impl Table {
             .get(name)
             .copied()
             .ok_or_else(|| anyhow!("missing column {name:?}"))
+    }
+
+    /// A column that older files may lack.
+    fn optional_col(&self, name: &str) -> Option<usize> {
+        self.columns.get(name).copied()
     }
 }
 
@@ -218,7 +241,14 @@ mod tests {
         // Regions and aggregation: A = cells 0 and 1, B = cell 2.
         let regions = &base.regions;
         let names: Vec<&str> = regions.iter().map(|(_, r)| r.name.as_str()).collect();
-        assert_eq!(names, ["Alpha", "Beta"]);
+        assert_eq!(names, ["Alpha", "Beta Territory"]);
+        let kinds: Vec<RegionKind> = regions.iter().map(|(_, r)| r.kind).collect();
+        assert_eq!(kinds, [RegionKind::State, RegionKind::Territory]);
+
+        // Cell names, with the other counties.
+        assert_eq!(base.names.name(CellIdx(0)), Some("St. Louis County"));
+        assert_eq!(base.names.also(CellIdx(0)), ["Jefferson County"]);
+        assert!(base.names.also(CellIdx(1)).is_empty());
         assert_eq!(regions.aggregate(cells, pop), vec![6000.0, 0.0]);
         // Rail share weighted by land: (1 × 1000 + 0 × 2000) / 3000.
         let rail = regions.aggregate(cells, cells.get("rail_transport").unwrap());

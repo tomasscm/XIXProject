@@ -1,0 +1,23 @@
+# United States, 1850, on a finer grid: H3 resolution 5 instead of 4.
+#
+# Same data and start as us1850.toml, seven times as many cells. For seeing
+# what the finer grid buys; the simulation runs about 7x slower (measured
+# December 2026: toy economy 27 simulated years a minute, against 192).
+# Build its data with:
+#   uv run xixetl build --scenario ../scenarios/us1850_r5.toml
+#
+# Paths are relative to this file's folder.
+
+name = "United States, 1850 (H3 res 5)"
+start_date = "1850-06-01" # the 1850 census reference day
+seed = 1850
+
+[map]
+# H3 resolution 5: ~250 km² per cell, smaller than most 1850 counties.
+resolution = 5
+# Rough outline, used only when the processed data below is missing.
+outline = "../data/regions/conus_rough.geojson"
+
+[data]
+processed = "../data/processed/us1850_r5"
+catalog = "../data/catalog"

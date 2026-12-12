@@ -23,7 +23,7 @@ pub mod sim;
 pub use geo;
 pub use h3o;
 
-pub use base::{BaseData, CellData, Quality, Regions};
+pub use base::{BaseData, CellData, CellNames, Quality, RegionKind, Regions};
 pub use calendar::{Bin, Cadence, Date};
 pub use events::EventQueue;
 pub use grid::{CellIdx, Grid, GridError};

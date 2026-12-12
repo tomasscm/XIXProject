@@ -13,6 +13,8 @@ from pathlib import Path
 from . import CATALOG_DIR
 
 KINDS = {"extensive", "intensive", "categorical"}
+#: Variable groups, in the order the app lists them.
+GROUPS = ("geography", "population", "agriculture", "manufacturing", "transport", "terrain", "climate")
 ACCESS = {"registration", "direct", "request"}
 
 
@@ -22,6 +24,7 @@ class Variable:
     label: str
     unit: str
     kind: str
+    group: str
     description: str
     weight: str | None = None
 
@@ -55,6 +58,8 @@ def load_variables(path: Path = CATALOG_DIR / "variables.toml") -> dict[str, Var
             raise CatalogError(f"variable {name!r}: {e}") from e
         if var.kind not in KINDS:
             raise CatalogError(f"variable {name!r}: unknown kind {var.kind!r}")
+        if var.group not in GROUPS:
+            raise CatalogError(f"variable {name!r}: unknown group {var.group!r} (one of {', '.join(GROUPS)})")
         if var.kind == "extensive" and var.weight is not None:
             raise CatalogError(f"variable {name!r}: extensive variables take no weight")
         if var.kind != "extensive" and var.weight is None:

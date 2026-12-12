@@ -16,6 +16,7 @@ struct VariableSpec {
     label: String,
     unit: String,
     kind: String,
+    group: String,
     #[serde(default)]
     weight: Option<String>,
     description: String,
@@ -52,6 +53,7 @@ pub fn parse_variables(text: &str) -> Result<Vec<VariableInfo>> {
                 label: spec.label,
                 unit: spec.unit,
                 kind,
+                group: spec.group,
                 weight: spec.weight,
                 description: spec.description,
             })
@@ -98,6 +100,7 @@ mod tests {
         let pop = vars.iter().find(|v| v.name == "pop_total").unwrap();
         assert_eq!(pop.label, "Population");
         assert_eq!(pop.kind, VarKind::Extensive);
+        assert_eq!(pop.group, "population");
         let rail = vars.iter().find(|v| v.name == "rail_transport").unwrap();
         assert_eq!(rail.weight.as_deref(), Some("area"));
 
@@ -112,6 +115,7 @@ mod tests {
             label = "X"
             unit = "u"
             kind = "sideways"
+            group = "test"
             description = ""
         "#;
         assert!(parse_variables(text).is_err());

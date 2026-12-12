@@ -110,6 +110,9 @@ pub struct VariableInfo {
     pub label: String,
     pub unit: String,
     pub kind: VarKind,
+    /// The theme it belongs to, e.g. `"population"` or `"terrain"`: the
+    /// app's map modes group variables by it.
+    pub group: String,
     /// For intensive and categorical variables: `"area"` or the name of an
     /// extensive variable to weight averages by.
     pub weight: Option<String>,
@@ -341,6 +344,70 @@ impl RegionIdx {
 pub struct Region {
     pub id: String,
     pub name: String,
+    pub kind: RegionKind,
+}
+
+/// What a region was politically in the data's year.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RegionKind {
+    State,
+    /// An organized territory, governed from Washington.
+    Territory,
+    /// The District of Columbia.
+    District,
+    /// US land with no territorial government yet.
+    Unorganized,
+    /// Not part of the country then (e.g. land bought from Mexico in 1853).
+    Foreign,
+}
+
+impl RegionKind {
+    pub const ALL: [RegionKind; 5] = [
+        RegionKind::State,
+        RegionKind::Territory,
+        RegionKind::District,
+        RegionKind::Unorganized,
+        RegionKind::Foreign,
+    ];
+
+    /// The ETL's codes: `"state"`, `"territory"`, `"district"`,
+    /// `"unorganized"`, `"foreign"`.
+    pub fn parse(code: &str) -> Option<Self> {
+        Some(match code {
+            "state" => RegionKind::State,
+            "territory" => RegionKind::Territory,
+            "district" => RegionKind::District,
+            "unorganized" => RegionKind::Unorganized,
+            "foreign" => RegionKind::Foreign,
+            _ => return None,
+        })
+    }
+
+    /// Best guess from a name, for processed folders written before kinds
+    /// were: "… Territory" is a territory, anything else a state.
+    pub fn guess(name: &str) -> Self {
+        if name.starts_with("Unorganized") {
+            RegionKind::Unorganized
+        } else if name.ends_with("Territory") {
+            RegionKind::Territory
+        } else if name.starts_with("District of Columbia") {
+            RegionKind::District
+        } else if name.starts_with("Not US") {
+            RegionKind::Foreign
+        } else {
+            RegionKind::State
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RegionKind::State => "State",
+            RegionKind::Territory => "Territory",
+            RegionKind::District => "Federal district",
+            RegionKind::Unorganized => "Unorganized territory",
+            RegionKind::Foreign => "Not part of the US",
+        }
+    }
 }
 
 /// A partition of the cells into regions (each cell in at most one).
@@ -444,11 +511,51 @@ impl Regions {
     }
 }
 
-/// Base data loaded for a scenario: per-cell values and the regions.
+/// Display names for cells, such as "Suffolk County": for people reading
+/// the map, never used as keys.
+#[derive(Debug, Clone, Default)]
+pub struct CellNames {
+    /// Indexed by `CellIdx`.
+    names: Vec<Option<String>>,
+    /// Other places with a real share of the cell, indexed by `CellIdx`.
+    also: Vec<Vec<String>>,
+}
+
+impl CellNames {
+    /// No names yet for `n_cells` cells.
+    pub fn new(n_cells: usize) -> Self {
+        Self {
+            names: vec![None; n_cells],
+            also: vec![Vec::new(); n_cells],
+        }
+    }
+
+    /// Names `cell`; `also` lists other places, separated by `"; "`.
+    pub fn set(&mut self, cell: CellIdx, name: &str, also: &str) {
+        let i = cell.index();
+        self.names[i] = Some(name.to_owned());
+        self.also[i] = also
+            .split("; ")
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+
+    pub fn name(&self, cell: CellIdx) -> Option<&str> {
+        self.names.get(cell.index())?.as_deref()
+    }
+
+    pub fn also(&self, cell: CellIdx) -> &[String] {
+        self.also.get(cell.index()).map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Base data loaded for a scenario: per-cell values, the regions, and names.
 #[derive(Debug, Clone)]
 pub struct BaseData {
     pub cells: CellData,
     pub regions: Regions,
+    pub names: CellNames,
 }
 
 #[cfg(test)]
@@ -461,9 +568,30 @@ mod tests {
             label: name.to_owned(),
             unit: String::new(),
             kind,
+            group: "test".into(),
             weight: weight.map(str::to_owned),
             description: String::new(),
         }
+    }
+
+    #[test]
+    fn names_split_their_also_list() {
+        let mut names = CellNames::new(2);
+        names.set(
+            CellIdx(0),
+            "Suffolk County",
+            "Middlesex County; Norfolk County",
+        );
+        names.set(CellIdx(1), "Orleans Parish", "");
+        assert_eq!(names.name(CellIdx(0)), Some("Suffolk County"));
+        assert_eq!(
+            names.also(CellIdx(0)),
+            ["Middlesex County", "Norfolk County"]
+        );
+        assert!(names.also(CellIdx(1)).is_empty());
+        assert_eq!(names.name(CellIdx(5)), None, "out of range is no name");
+        assert_eq!(RegionKind::guess("Utah Territory"), RegionKind::Territory);
+        assert_eq!(RegionKind::parse("foreign"), Some(RegionKind::Foreign));
     }
 
     /// Three cells: 0 and 1 in region A, 2 in region B.
@@ -494,10 +622,12 @@ mod tests {
                 Region {
                     id: "A".into(),
                     name: "A".into(),
+                    kind: RegionKind::State,
                 },
                 Region {
                     id: "B".into(),
                     name: "B".into(),
+                    kind: RegionKind::Territory,
                 },
             ],
             vec![Some(RegionIdx(0)), Some(RegionIdx(0)), Some(RegionIdx(1))],

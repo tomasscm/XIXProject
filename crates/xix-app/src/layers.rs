@@ -1,12 +1,15 @@
 //! Map layers: one number per cell, drawn as a choropleth.
 //!
-//! Three families: geography computed from the grid, base data loaded from
-//! the ETL (the 1850 census), and live layers from the running model.
+//! Four families: geography computed from the grid, base data loaded from
+//! the ETL (the 1850 census, terrain), the political map, and live layers
+//! from the running model.
 
 use xix_core::base::{CellData, LAND_AREA, Regions, VarKind};
+
+use crate::{colors, terrain};
 use xix_core::{CellIdx, CellLayer, Grid};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Layer {
     Latitude,
     Longitude,
@@ -56,13 +59,25 @@ impl Layer {
     }
 }
 
-/// Which layer is shown: a geography layer, the i-th base-data variable, or
-/// the i-th simulation layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which layer is shown: a geography layer, the i-th base-data variable,
+/// the regions, or the i-th simulation layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LayerChoice {
     Geo(Layer),
     Base(usize),
+    Political,
     Sim(usize),
+}
+
+/// How a layer's classes become colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Style {
+    /// Classes cut from the data, on the viridis ramp.
+    Sequential,
+    /// Fixed elevation bands with hypsometric tints, and relief shading.
+    Hypsometric,
+    /// Values are region indices; each region gets its political color.
+    Political,
 }
 
 /// How values map to colors.
@@ -74,7 +89,28 @@ pub enum Scale {
     Log,
 }
 
-/// A layer's values for every cell, plus their range (for the color scale).
+/// How a layer's values are cut into classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Classes {
+    /// Ten classes of equal width, on the layer's scale (equal ratios on a
+    /// log scale). Colors keep their meaning across the map.
+    EqualSteps,
+    /// Ten classes holding a tenth of the cells each: the most contrast,
+    /// but neighboring colors may be close in value.
+    Deciles,
+}
+
+impl Classes {
+    pub fn label(self, scale: Scale) -> &'static str {
+        match (self, scale) {
+            (Classes::EqualSteps, Scale::Linear) => "Equal steps",
+            (Classes::EqualSteps, Scale::Log) => "Equal steps (log)",
+            (Classes::Deciles, _) => "Deciles",
+        }
+    }
+}
+
+/// A layer's values for every cell, cut into at most ten classes.
 pub struct LayerData {
     pub choice: LayerChoice,
     pub label: String,
@@ -82,15 +118,20 @@ pub struct LayerData {
     /// `None`: pick decimals from each value's size.
     decimals: Option<usize>,
     pub values: Vec<f64>,
-    pub min: f64,
-    pub max: f64,
+    pub style: Style,
     pub scale: Scale,
+    /// Upper bounds of every class but the last, ascending: a value `v` is in
+    /// class `breaks.partition_point(|b| b <= v)`. Empty when all values are
+    /// equal (one class).
+    pub breaks: Vec<f64>,
+    /// Cells in each class (`breaks.len() + 1` entries).
+    pub counts: Vec<usize>,
     /// Some cells have no data (`NaN`).
     pub has_missing: bool,
 }
 
 impl LayerData {
-    pub fn geo(layer: Layer, grid: &Grid) -> Self {
+    pub fn geo(layer: Layer, grid: &Grid, classes: Classes) -> Self {
         let values = grid.indices().map(|i| layer.value(grid, i)).collect();
         Self::new(
             LayerChoice::Geo(layer),
@@ -99,10 +140,31 @@ impl LayerData {
             Some(layer.decimals()),
             values,
             Scale::Linear,
+            classes,
         )
     }
 
-    pub fn sim(index: usize, layer: &CellLayer) -> Self {
+    /// The regions, as region indices (`NaN` for cells in none).
+    pub fn political(regions: &Regions, grid: &Grid, year: i32) -> Self {
+        let values = grid
+            .indices()
+            .map(|c| regions.of(c).map_or(f64::NAN, |r| r.index() as f64))
+            .collect();
+        Self {
+            choice: LayerChoice::Political,
+            label: format!("States and territories, {year}"),
+            unit: String::new(),
+            decimals: Some(0),
+            values,
+            style: Style::Political,
+            scale: Scale::Linear,
+            breaks: Vec::new(),
+            counts: vec![0],
+            has_missing: false,
+        }
+    }
+
+    pub fn sim(index: usize, layer: &CellLayer, classes: Classes) -> Self {
         Self::new(
             LayerChoice::Sim(index),
             layer.name.to_owned(),
@@ -110,6 +172,7 @@ impl LayerData {
             Some(layer.decimals),
             layer.values.clone(),
             Scale::Linear,
+            classes,
         )
     }
 
@@ -122,6 +185,7 @@ impl LayerData {
         regions: &Regions,
         grid: &Grid,
         by_region: bool,
+        classes: Classes,
     ) -> Self {
         let var = &data.variables()[index];
         let info = &var.info;
@@ -148,7 +212,21 @@ impl LayerData {
             label
         };
         let scale = if density { Scale::Log } else { Scale::Linear };
-        Self::new(LayerChoice::Base(index), label, unit, None, values, scale)
+        let mut layer = Self::new(
+            LayerChoice::Base(index),
+            label,
+            unit,
+            None,
+            values,
+            scale,
+            classes,
+        );
+        // Elevation keeps fixed bands, so a color always means one height.
+        if info.name == terrain::ELEVATION && !by_region {
+            layer.style = Style::Hypsometric;
+            layer.set_breaks(terrain::BANDS_M.to_vec());
+        }
+        layer
     }
 
     fn new(
@@ -158,71 +236,104 @@ impl LayerData {
         decimals: Option<usize>,
         values: Vec<f64>,
         scale: Scale,
+        classes: Classes,
     ) -> Self {
-        let (min, max) = match scale {
-            Scale::Linear => values
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite())
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| {
-                    (lo.min(v), hi.max(v))
-                }),
-            Scale::Log => log_range(&values),
-        };
+        let breaks = class_breaks(&values, scale, classes);
         let has_missing = values.iter().any(|v| v.is_nan());
-        Self {
+        let mut layer = Self {
             choice,
             label,
             unit,
             decimals,
             values,
-            min,
-            max,
+            style: Style::Sequential,
             scale,
+            breaks: Vec::new(),
+            counts: Vec::new(),
             has_missing,
-        }
-    }
-
-    /// A cell's value scaled to `[0, 1]` along the color ramp, or `None`
-    /// where there is no data.
-    pub fn normalized(&self, idx: CellIdx) -> Option<f32> {
-        let v = self.values.get(idx.index()).copied().unwrap_or(f64::NAN);
-        if v.is_nan() {
-            return None;
-        }
-        Some(self.position(v))
-    }
-
-    /// Where `v` sits on the color ramp, in `[0, 1]`.
-    pub fn position(&self, v: f64) -> f32 {
-        let (lo, hi, v) = match self.scale {
-            Scale::Linear => (self.min, self.max, v),
-            Scale::Log if v <= 0.0 => return 0.0,
-            Scale::Log => (self.min.ln(), self.max.ln(), v.ln()),
         };
-        let span = hi - lo;
-        if span > 0.0 && v.is_finite() {
-            ((v - lo) / span).clamp(0.0, 1.0) as f32
-        } else {
-            0.5
+        layer.set_breaks(breaks);
+        layer
+    }
+
+    /// Sets the class breaks and recounts the cells in each class.
+    fn set_breaks(&mut self, breaks: Vec<f64>) {
+        let mut counts = vec![0; breaks.len() + 1];
+        for v in self.values.iter().filter(|v| !v.is_nan()) {
+            counts[breaks.partition_point(|b| b <= v)] += 1;
+        }
+        self.breaks = breaks;
+        self.counts = counts;
+    }
+
+    /// Whether the user can choose how classes are cut (not for fixed bands
+    /// or regions).
+    pub fn has_class_choice(&self) -> bool {
+        self.style == Style::Sequential
+    }
+
+    /// A class's color.
+    pub fn class_color(&self, class: usize, dark_mode: bool) -> colors::Color32 {
+        match self.style {
+            Style::Hypsometric => colors::terrain(class),
+            _ => colors::class_color(class, self.n_classes(), dark_mode),
         }
     }
 
-    /// The value at position `t` of the ramp (the inverse of `position`),
-    /// for legend labels.
-    pub fn value_at(&self, t: f64) -> f64 {
-        match self.scale {
-            Scale::Linear => self.min + t * (self.max - self.min),
-            Scale::Log => (self.min.ln() + t * (self.max.ln() - self.min.ln())).exp(),
+    /// Number of classes (at most ten).
+    pub fn n_classes(&self) -> usize {
+        self.breaks.len() + 1
+    }
+
+    /// A cell's class (0 = lowest), or `None` where there is no data.
+    pub fn class_of(&self, idx: CellIdx) -> Option<usize> {
+        let v = self.values.get(idx.index()).copied().unwrap_or(f64::NAN);
+        // `partition_point` is a binary search: the number of breaks `<= v`.
+        (!v.is_nan()).then(|| self.breaks.partition_point(|b| *b <= v))
+    }
+
+    /// The legend text for a class: "below 2.5", "2.5 – 5", "40 and up".
+    pub fn class_label(&self, class: usize) -> String {
+        let n = |v: f64| self.format_break(v);
+        let last = self.breaks.len();
+        match (class, last) {
+            (_, 0) => "all values".to_owned(),
+            (0, _) => format!("below {}", n(self.breaks[0])),
+            (c, l) if c >= l => format!("{} and up", n(self.breaks[l - 1])),
+            (c, _) => format!("{} – {}", n(self.breaks[c - 1]), n(self.breaks[c])),
         }
+    }
+
+    /// The layer's unit for the legend heading ("" if none).
+    pub fn unit(&self) -> &str {
+        &self.unit
     }
 
     pub fn format(&self, value: f64) -> String {
-        format_value(
-            value,
-            &self.unit,
-            self.decimals.unwrap_or_else(|| auto_decimals(value)),
-        )
+        format_value(value, &self.unit, self.decimals(value))
+    }
+
+    /// A class break for the legend: two significant digits, no trailing
+    /// zeros, no unit (the heading shows it) except `$` and `%`, which change
+    /// how the number is written.
+    fn format_break(&self, value: f64) -> String {
+        let unit = if self.unit.starts_with('$') {
+            "$"
+        } else if self.unit == "%" {
+            "%"
+        } else {
+            ""
+        };
+        let text = format_value(value, unit, sig_decimals(value));
+        if text.contains('.') {
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            text
+        }
+    }
+
+    fn decimals(&self, value: f64) -> usize {
+        self.decimals.unwrap_or_else(|| auto_decimals(value))
     }
 
     pub fn format_cell(&self, idx: CellIdx) -> String {
@@ -231,6 +342,50 @@ impl LayerData {
             _ => "no data".to_owned(),
         }
     }
+}
+
+/// The class breaks for `values` (see [`LayerData::breaks`]).
+fn class_breaks(values: &[f64], scale: Scale, classes: Classes) -> Vec<f64> {
+    let n = colors::MAX_CLASSES;
+    let mut finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return Vec::new();
+    }
+    finite.sort_by(f64::total_cmp);
+    let mut breaks: Vec<f64> = match classes {
+        Classes::EqualSteps => {
+            let (lo, hi) = match scale {
+                Scale::Linear => (finite[0], finite[finite.len() - 1]),
+                Scale::Log => log_range(&finite),
+            };
+            if !(lo.is_finite() && hi > lo) {
+                return Vec::new();
+            }
+            (1..n)
+                .map(|k| {
+                    let t = k as f64 / n as f64;
+                    match scale {
+                        Scale::Linear => lo + t * (hi - lo),
+                        Scale::Log => (lo.ln() + t * (hi.ln() - lo.ln())).exp(),
+                    }
+                })
+                .collect()
+        }
+        // The k-th break is the value a k-tenth of the way through the
+        // sorted list.
+        Classes::Deciles => (1..n).map(|k| finite[k * finite.len() / n]).collect(),
+    };
+    // Two significant digits make legend labels that match the boundaries
+    // exactly ("below 10", not "below 10.0" for 10.000000001). Ties (many
+    // cells with the same value, e.g. zero) and rounding give repeated
+    // breaks: merge them, and drop breaks at or below the smallest value,
+    // which would leave the lowest class empty.
+    for b in &mut breaks {
+        *b = round_sig(*b);
+    }
+    breaks.dedup();
+    breaks.retain(|b| *b > finite[0]);
+    breaks
 }
 
 /// Share of the smallest positive values a log scale leaves below its range.
@@ -276,13 +431,32 @@ fn per_km2(unit: &str) -> String {
     }
 }
 
-/// Enough decimals to show two or three significant digits of small values.
+/// `v` rounded to two significant digits: 0.001349 → 0.0013, 48.7 → 49.
+fn round_sig(v: f64) -> f64 {
+    if v == 0.0 || !v.is_finite() {
+        return v;
+    }
+    let step = 10f64.powi(v.abs().log10().floor() as i32 - 1);
+    (v / step).round() * step
+}
+
+/// Decimals that show two significant digits: 0.0013 → 4, 2.5 → 1, 49 → 0.
+fn sig_decimals(v: f64) -> usize {
+    if v == 0.0 || !v.is_finite() {
+        return 0;
+    }
+    (1 - v.abs().log10().floor() as i32).clamp(0, 8) as usize
+}
+
+/// Enough decimals to show about two significant digits of small values:
+/// 12.5, 3.25, 0.50, 0.0013.
 pub fn auto_decimals(value: f64) -> usize {
     match value.abs() {
-        v if v == 0.0 || v >= 100.0 => 0,
+        v if v == 0.0 || v >= 100.0 || !v.is_finite() => 0,
         v if v >= 10.0 => 1,
         v if v >= 1.0 => 2,
-        _ => 3,
+        // 0.5 → 2 decimals, 0.05 → 3, 0.0013 → 4.
+        v => ((-v.log10()).floor() as usize + 2).min(8),
     }
 }
 
@@ -343,26 +517,81 @@ mod tests {
         assert_eq!(format_value(f64::NAN, "$", 1), "no data");
     }
 
-    #[test]
-    fn log_scale_positions() {
-        let layer = LayerData::new(
+    fn layer(values: Vec<f64>, scale: Scale, classes: Classes) -> LayerData {
+        LayerData::new(
             LayerChoice::Base(0),
             "x".into(),
             String::new(),
             None,
-            vec![0.0, 1.0, 10.0, 100.0, f64::NAN],
-            Scale::Log,
+            values,
+            scale,
+            classes,
+        )
+    }
+
+    #[test]
+    fn equal_steps_on_a_log_scale() {
+        // 1, 10, …, 10^10: ten equal steps in the logarithm, one decade each.
+        let values: Vec<f64> = (0..=10).map(|k| 10f64.powi(k)).collect();
+        let l = layer(values, Scale::Log, Classes::EqualSteps);
+        assert_eq!(l.n_classes(), 10);
+        assert!((l.breaks[0] - 10.0).abs() < 1e-6);
+        assert_eq!(l.class_of(CellIdx(0)), Some(0));
+        assert_eq!(l.class_of(CellIdx(10)), Some(9));
+        assert_eq!(l.counts.iter().sum::<usize>(), 11);
+        assert_eq!(l.class_label(0), "below 10");
+        assert_eq!(l.class_label(9), "1,000,000,000 and up");
+    }
+
+    #[test]
+    fn deciles_hold_a_tenth_each_and_merge_ties() {
+        let values: Vec<f64> = (0..100).map(f64::from).collect();
+        let l = layer(values, Scale::Linear, Classes::Deciles);
+        assert_eq!(l.counts, vec![10; 10]);
+        // Half the cells at zero: the zero class absorbs the tied breaks.
+        let mut values = vec![0.0; 50];
+        values.extend((1..=50).map(f64::from));
+        values.push(f64::NAN);
+        let l = layer(values, Scale::Linear, Classes::Deciles);
+        assert_eq!(l.class_of(CellIdx(0)), Some(0));
+        assert_eq!(l.counts[0], 50);
+        assert_eq!(l.n_classes(), 6, "zeros, then five deciles of the rest");
+        assert_eq!(l.class_of(CellIdx(100)), None, "no data");
+        assert!(l.has_missing);
+    }
+
+    #[test]
+    fn fixed_breaks_recount_the_classes() {
+        let mut l = layer(
+            vec![50.0, 150.0, 3000.0, f64::NAN],
+            Scale::Linear,
+            Classes::Deciles,
         );
-        assert_eq!(
-            (layer.min, layer.max),
-            (1.0, 100.0),
-            "zeros are below the range"
-        );
-        assert_eq!(layer.normalized(CellIdx(0)), Some(0.0));
-        assert_eq!(layer.normalized(CellIdx(2)), Some(0.5));
-        assert_eq!(layer.normalized(CellIdx(4)), None, "no data");
-        assert!((layer.value_at(0.5) - 10.0).abs() < 1e-9);
-        assert!(layer.has_missing);
+        l.set_breaks(terrain::BANDS_M.to_vec());
+        assert_eq!(l.n_classes(), 10);
+        assert_eq!(l.class_of(CellIdx(1)), Some(1));
+        assert_eq!(l.class_of(CellIdx(2)), Some(9));
+        assert_eq!(l.counts.iter().sum::<usize>(), 3);
+        assert_eq!(l.class_label(9), "2,500 and up");
+    }
+
+    #[test]
+    fn a_constant_layer_has_one_class() {
+        let l = layer(vec![6.0; 5], Scale::Linear, Classes::EqualSteps);
+        assert_eq!(l.n_classes(), 1);
+        assert_eq!(l.class_label(0), "all values");
+    }
+
+    #[test]
+    fn decimals_follow_the_size() {
+        assert_eq!(auto_decimals(0.5), 2);
+        assert_eq!(auto_decimals(0.0013), 4);
+        assert_eq!(auto_decimals(250.0), 0);
+        assert!((round_sig(0.001349) - 0.0013).abs() < 1e-12);
+        assert_eq!(round_sig(48.7), 49.0);
+        assert_eq!(sig_decimals(0.0013), 4);
+        assert_eq!(sig_decimals(2.5), 1);
+        assert_eq!(sig_decimals(49.0), 0);
     }
 
     #[test]

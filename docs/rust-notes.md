@@ -173,3 +173,30 @@ Small chains that replace nested `match`es:
 
 ### Test fixtures
 `Path::new(env!("CARGO_MANIFEST_DIR"))` is the crate's folder, fixed at compile time. Tests find fixtures relative to it, whatever the working directory. The tiny Parquet fixture in `crates/xix-data/tests/fixtures/tiny/` is written by the ETL's own code (`uv run python -m xixetl.fixture ...`). A test that needs the user's NHGIS data returns early with a note when the files are missing (`processed_us1850_matches_the_census`).
+
+### Binary search, `dedup` and `retain`
+- A map class is found with `breaks.partition_point(|b| *b <= v)` ([layers.rs](../crates/xix-app/src/layers.rs) `class_of`): on a sorted slice, a binary search for the first element where the condition turns false, which is the number of breaks at or below `v`. That is O(log n) and needs no `match` over ten cases.
+- `breaks.dedup()` removes *consecutive* duplicates in place (enough here, since the breaks are sorted), and `breaks.retain(|b| *b > lowest)` keeps only the elements that pass a test. Both work on the `Vec` itself, with no new allocation (`class_breaks`).
+
+### Overlays in egui
+The legend is an `egui::Area` ([main.rs](../crates/xix-app/src/main.rs) `legend_overlay`): a free-floating layer drawn above the panels, placed with `fixed_pos` plus `pivot(Align2::LEFT_BOTTOM)` so its lower-left corner sits at the map's. Because it is a layer above the map, the pointer over the legend doesn't pan or hover the map. Its id comes from `Id::unique("legend")`: egui 0.38 deprecated `Id::new` in favour of names that say whether an id is globally unique or a local salt.
+
+## Map modes, names and terrain
+
+### `Option::transpose`
+Reading an optional column whose values can be invalid gives an `Option<Result<RegionKind>>`: maybe a value, and if so maybe a bad one. `.transpose()` flips it into a `Result<Option<RegionKind>>`, so `?` can stop on the error while a missing value stays `None` ([processed.rs](../crates/xix-data/src/processed.rs), region kinds).
+
+### `max_by_key` with a tuple and `Reverse`
+The political coloring picks the next region with `max_by_key(|&r| (constrained, neighbors, Reverse(r)))` ([political.rs](../crates/xix-app/src/political.rs)). Tuples compare element by element, so this is "most constrained, then most neighbors, then *lowest* index": `std::cmp::Reverse` flips the order of the one element it wraps. The neighbor sets are `BTreeSet`s so iteration order, and with it the colors, is the same every run.
+
+### Enums as `HashMap` keys
+`MapMode` and `LayerChoice` derive `Hash` and `Eq`, so `HashMap<MapMode, LayerChoice>` can remember the last layer of each mode ([main.rs](../crates/xix-app/src/main.rs) `set_mode`). An enum variant with data, like `MapMode::Theme(usize)`, hashes its data too.
+
+### `as_deref` on `Option<Arc<T>>`
+`self.base` is an `Option<Arc<BaseData>>`; functions that only read it take `Option<&BaseData>`. `self.base.as_deref()` does the conversion: it borrows through the `Arc` (which implements `Deref`) without cloning it.
+
+### Data-driven UI
+The theme modes are not an enum of themes: they are built from the `group` field of the variable catalog at startup ([modes.rs](../crates/xix-app/src/modes.rs)), and `MapMode::Theme(i)` indexes that list. A new group in `variables.toml` becomes a new mode with no Rust change, in the spirit of keeping content in data.
+
+### Windows with a fixed id
+An `egui::Window`'s id defaults to a hash of its title. The hex window's title is the hex's name, so it gets `.id(Id::unique("cell_window"))`: otherwise each hex would open a new window at the default spot instead of updating the one already open ([main.rs](../crates/xix-app/src/main.rs) `cell_window`).

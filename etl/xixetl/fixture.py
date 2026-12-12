@@ -5,7 +5,8 @@ Regenerate the committed copy after changing the processed format::
 
     uv run python -m xixetl.fixture ../crates/xix-data/tests/fixtures/tiny
 
-Three resolution-4 cells near St. Louis: two in region ``A``, one in ``B``.
+Three resolution-4 cells near St. Louis: two in state ``A``, one in territory
+``B``, each with a display name (the last one named after a later county).
 The values include rows the loader must skip (another year, a settlement)
 and one imputed value, for the provenance checks.
 """
@@ -38,7 +39,9 @@ def write_tiny(out_dir: Path) -> None:
     table = cells_table(cells)
     ids = [h3.str_to_int(c) for c in cells]
     regions = pd.Series(["A", "A", "B"], index=ids)
-    names = {"A": "Alpha", "B": "Beta"}
+    region_names = {"A": "Alpha", "B": "Beta Territory"}
+    cell_names = pd.Series(["St. Louis County", "Jefferson County", "Madison County (as of 1900)"], index=ids)
+    also = pd.Series(["Jefferson County", "", ""], index=ids)
 
     obs, imp = int(Quality.OBSERVED), int(Quality.IMPUTED)
     rows = []
@@ -59,7 +62,7 @@ def write_tiny(out_dir: Path) -> None:
     rows.append((ids[0], "St. Louis", YEAR, "pop_total", 4000.0, "nhgis_1850", obs))
 
     values = pa.Table.from_pylist([dict(zip(SCHEMA.names, r)) for r in rows], schema=SCHEMA)
-    write_processed(out_dir, table, regions, names, values)
+    write_processed(out_dir, table, regions, region_names, values, names=cell_names, also=also)
 
 
 if __name__ == "__main__":

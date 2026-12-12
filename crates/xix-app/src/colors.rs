@@ -1,44 +1,48 @@
-//! Color ramps for map layers.
+//! Colors for map layers and charts.
 //!
-//! A sequential (magnitude) layer uses one hue, light to dark. Low values sit
-//! close to the background color, so on a dark background the ramp runs
-//! dark→light and on a light background light→dark.
+//! Map layers are binned: each cell gets one of at most ten classes, and each
+//! class one color. Low classes sit close to the background color, so on a
+//! light background the palette runs light→dark and on a dark background
+//! dark→light.
 
-use eframe::egui::Color32;
+pub use eframe::egui::Color32;
 
-/// Sequential blue ramp, steps 100 → 700 (lightest → darkest).
-const BLUE: [[u8; 3]; 13] = [
-    [0xcc, 0xe3, 0xfd], // 100
-    [0xb6, 0xd5, 0xf8], // 150
-    [0x9d, 0xc8, 0xf7], // 200
-    [0x84, 0xb9, 0xf3], // 250
-    [0x6a, 0xab, 0xf1], // 300
-    [0x51, 0x9c, 0xed], // 350
-    [0x33, 0x8c, 0xed], // 400
-    [0x25, 0x7d, 0xe0], // 450
-    [0x23, 0x70, 0xcd], // 500
-    [0x1b, 0x64, 0xbe], // 550
-    [0x17, 0x57, 0xac], // 600
-    [0x0f, 0x4a, 0x96], // 650
-    [0x0e, 0x3d, 0x7e], // 700
+/// The ten class colors, low → high on a light background: viridis (CC0),
+/// sampled at ten even steps.
+///
+/// One hue cannot carry ten classes: even spaced evenly in OKLab, ten blues
+/// differ by only ~7.5 between neighbors (OKLab × 100), and our earlier blue
+/// ramp by 5.3. Viridis changes hue as it darkens, so neighbors differ by
+/// 7.9–10.2, its lightness rises evenly, and it stays readable with
+/// red-green color blindness.
+const CLASSES: [[u8; 3]; 10] = [
+    [0xfd, 0xe7, 0x25],
+    [0xb5, 0xde, 0x2b],
+    [0x6e, 0xce, 0x58],
+    [0x35, 0xb7, 0x79],
+    [0x1f, 0x9e, 0x89],
+    [0x26, 0x82, 0x8e],
+    [0x31, 0x68, 0x8e],
+    [0x3e, 0x49, 0x89],
+    [0x48, 0x28, 0x78],
+    [0x44, 0x01, 0x54],
 ];
 
-/// Maps `t` in `[0, 1]` (low → high) to a color on the sequential ramp.
-pub fn sequential(t: f32, dark_mode: bool) -> Color32 {
-    let t = if t.is_finite() {
-        t.clamp(0.0, 1.0)
+/// The most classes a layer can have.
+pub const MAX_CLASSES: usize = CLASSES.len();
+
+/// Color of class `class` (0 = lowest) in a layer with `n` classes. Fewer
+/// than ten classes spread over the whole palette, so the lowest and highest
+/// keep the end colors.
+pub fn class_color(class: usize, n: usize, dark_mode: bool) -> Color32 {
+    let last = MAX_CLASSES - 1;
+    let along = if n <= 1 {
+        last / 2
     } else {
-        0.0
+        (class.min(n - 1) * last + (n - 1) / 2) / (n - 1) // rounded
     };
-    // In dark mode, low values are the dark end of the ramp.
-    let along = if dark_mode { 1.0 - t } else { t };
-    let pos = along * (BLUE.len() - 1) as f32;
-    let i = (pos.floor() as usize).min(BLUE.len() - 2);
-    let frac = pos - i as f32;
-    let [r0, g0, b0] = BLUE[i];
-    let [r1, g1, b1] = BLUE[i + 1];
-    let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * frac).round() as u8;
-    Color32::from_rgb(mix(r0, r1), mix(g0, g1), mix(b0, b1))
+    let [r, g, b] = CLASSES[if dark_mode { last - along } else { along }];
+    Color32::from_rgb(r, g, b)
 }
 
 /// Cells with no data: a neutral gray, clearly off the blue ramp at both
@@ -48,6 +52,77 @@ pub fn no_data(dark_mode: bool) -> Color32 {
         Color32::from_rgb(0x4a, 0x4a, 0x4a)
     } else {
         Color32::from_rgb(0xd6, 0xd6, 0xd6)
+    }
+}
+
+/// Political map fills: six colors where every pair differs by at least 16
+/// (OKLab × 100) to normal vision and 8.4 under protanopia or deuteranopia
+/// (Machado 2009), found by a max–min search over light, moderately
+/// saturated colors. Neighboring regions always get different slots (see
+/// `political.rs`), and borders are drawn too. They are lighter than chart
+/// colors on purpose: large areas read better in soft tints.
+const POLITICAL: [Color32; 6] = [
+    Color32::from_rgb(0xd4, 0x80, 0x53), // terracotta
+    Color32::from_rgb(0xee, 0xa3, 0xc9), // pink
+    Color32::from_rgb(0xc5, 0xc4, 0x63), // olive
+    Color32::from_rgb(0x64, 0xa8, 0x8f), // sea green
+    Color32::from_rgb(0x95, 0x8c, 0xde), // periwinkle
+    Color32::from_rgb(0x5d, 0xcd, 0xfa), // sky
+];
+
+/// Number of political colors.
+pub const POLITICAL_SLOTS: usize = POLITICAL.len();
+
+pub fn political(slot: usize) -> Color32 {
+    POLITICAL[slot % POLITICAL.len()]
+}
+
+/// US land with no territorial government: a warm neutral, between the
+/// political tints and the no-data gray.
+pub fn unorganized(dark_mode: bool) -> Color32 {
+    if dark_mode {
+        Color32::from_rgb(0x5c, 0x57, 0x4e)
+    } else {
+        Color32::from_rgb(0xe6, 0xdf, 0xcf)
+    }
+}
+
+/// Hypsometric tints for the elevation bands (see `terrain::BANDS_M`), low
+/// to high: greens, then tans and browns, then gray and near-white peaks.
+/// Neighboring bands differ by 7.9–11 (OKLab × 100), 6.5 or more under
+/// red-green color blindness; relief shading adds a second cue.
+const TERRAIN: [Color32; 10] = [
+    Color32::from_rgb(0x4f, 0x9a, 0x5e),
+    Color32::from_rgb(0x86, 0xb8, 0x73),
+    Color32::from_rgb(0xbd, 0xd3, 0x89),
+    Color32::from_rgb(0xec, 0xe5, 0x9a),
+    Color32::from_rgb(0xf0, 0xc4, 0x7f),
+    Color32::from_rgb(0xd8, 0xa0, 0x66),
+    Color32::from_rgb(0xb9, 0x84, 0x55),
+    Color32::from_rgb(0x91, 0x67, 0x4b),
+    Color32::from_rgb(0x8e, 0x8b, 0x88),
+    Color32::from_rgb(0xe3, 0xe0, 0xdc),
+];
+
+/// The color of elevation band `band` (0 = lowest). Fixed colors: a band
+/// means the same height on every map and in both themes.
+pub fn terrain(band: usize) -> Color32 {
+    TERRAIN[band.min(TERRAIN.len() - 1)]
+}
+
+/// `a` moved a fraction `t` of the way to `b`.
+pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
+}
+
+/// Relief shading: `factor` below 1 darkens toward black, above 1 lightens
+/// toward white (1 leaves the color as it is).
+pub fn shade(color: Color32, factor: f32) -> Color32 {
+    if factor < 1.0 {
+        blend(color, Color32::BLACK, 1.0 - factor)
+    } else {
+        blend(color, Color32::WHITE, factor - 1.0)
     }
 }
 
@@ -89,10 +164,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ends_of_the_ramp() {
-        assert_eq!(sequential(0.0, false), Color32::from_rgb(0xcc, 0xe3, 0xfd));
-        assert_eq!(sequential(1.0, false), Color32::from_rgb(0x0e, 0x3d, 0x7e));
-        assert_eq!(sequential(0.0, true), Color32::from_rgb(0x0e, 0x3d, 0x7e));
-        assert_eq!(sequential(f32::NAN, false), sequential(0.0, false));
+    fn classes_spread_over_the_palette() {
+        let yellow = Color32::from_rgb(0xfd, 0xe7, 0x25);
+        let purple = Color32::from_rgb(0x44, 0x01, 0x54);
+        assert_eq!(class_color(0, 10, false), yellow);
+        assert_eq!(class_color(9, 10, false), purple);
+        // Dark mode flips the palette: low values are dark.
+        assert_eq!(class_color(0, 10, true), purple);
+        // Three classes use the ends and the middle.
+        assert_eq!(class_color(0, 3, false), yellow);
+        assert_eq!(class_color(2, 3, false), purple);
+        assert_eq!(class_color(1, 3, false), class_color(5, 10, false));
+    }
+
+    #[test]
+    fn shading_and_blending() {
+        let c = Color32::from_rgb(100, 150, 200);
+        assert_eq!(shade(c, 1.0), c);
+        assert_eq!(shade(c, 0.5), Color32::from_rgb(50, 75, 100));
+        assert_eq!(shade(c, 2.0), Color32::WHITE);
+        assert_eq!(
+            blend(Color32::BLACK, Color32::WHITE, 0.5),
+            Color32::from_gray(128)
+        );
+        assert_eq!(political(POLITICAL_SLOTS), political(0), "slots wrap");
     }
 }

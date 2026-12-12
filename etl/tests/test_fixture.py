@@ -12,4 +12,7 @@ def test_tiny_fixture_is_valid_processed_data(tmp_path):
     cells = pq.read_table(tmp_path / "cells.parquet")
     assert cells.num_rows == 3
     assert cells.column("region").to_pylist() == ["A", "A", "B"]
-    assert pq.read_table(tmp_path / "regions.parquet").column("name").to_pylist() == ["Alpha", "Beta"]
+    assert cells.column("name").to_pylist()[0] == "St. Louis County"
+    regions = pq.read_table(tmp_path / "regions.parquet")
+    assert regions.column("name").to_pylist() == ["Alpha", "Beta Territory"]
+    assert regions.column("kind").to_pylist() == ["state", "territory"]

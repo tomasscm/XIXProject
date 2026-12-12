@@ -1,29 +1,38 @@
 //! `xix-app`: the desktop viewer.
 //!
-//! Usage: `cargo run -p xix-app --release -- [scenario.toml] [--play]`
+//! Usage: `cargo run -p xix-app --release -- [scenario.toml] [--play]
+//! [--mode=<mode>] [--select=<lat>,<lng>]`
 //!
-//! `--play` starts the simulation as soon as the window opens.
+//! - `--play` starts the simulation as soon as the window opens.
+//! - `--mode=terrain` opens in a map mode, by its label (any case).
+//! - `--select=42.36,-71.06` opens the details window of the hex there.
 
 mod charts;
 mod colors;
 mod layers;
 mod map_view;
+mod modes;
+mod political;
 mod sim_thread;
+mod terrain;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
-use eframe::egui::{self, RichText, Stroke};
-use layers::{Layer, LayerChoice, LayerData, Scale};
+use eframe::egui::{self, Color32, RichText, Stroke};
+use layers::{Classes, Layer, LayerChoice, LayerData, Style};
 use map_view::MapView;
+use modes::{MapMode, Modes};
 use sim_thread::{Command, SimHandle, Speed, Update};
-use xix_core::base::{BaseData, CellVariable};
+use xix_core::base::{BaseData, CellVariable, RegionKind};
 use xix_core::{AlbersEqualArea, CellIdx, CellLayer, Date, Grid};
 use xix_data::{Scenario, World};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let autoplay = args.iter().any(|a| a == "--play");
+    let open = Opening::parse(&args)?;
     let scenario_path = args
         .iter()
         .find(|a| !a.starts_with("--"))
@@ -62,10 +71,40 @@ fn main() -> Result<()> {
             if autoplay {
                 handle.send(Command::Play);
             }
-            Ok(Box::new(XixApp::new(scenario, world, handle)))
+            let mut app = XixApp::new(scenario, world, handle);
+            app.open(&open);
+            Ok(Box::new(app))
         }),
     )
     .map_err(|e| anyhow!("window error: {e}"))
+}
+
+/// Where the window opens: a map mode and a selected point, from the
+/// command line.
+#[derive(Default)]
+struct Opening {
+    mode: Option<String>,
+    select: Option<(f64, f64)>,
+}
+
+impl Opening {
+    fn parse(args: &[String]) -> Result<Self> {
+        let mut open = Opening::default();
+        for arg in args {
+            if let Some(mode) = arg.strip_prefix("--mode=") {
+                open.mode = Some(mode.to_lowercase());
+            } else if let Some(point) = arg.strip_prefix("--select=") {
+                // `split_once` + `parse`: "42.36,-71.06" → (42.36, -71.06).
+                let parsed = point.split_once(',').and_then(|(lat, lng)| {
+                    Some((lat.trim().parse().ok()?, lng.trim().parse().ok()?))
+                });
+                open.select = Some(
+                    parsed.ok_or_else(|| anyhow!("--select wants <lat>,<lng>, got {point:?}"))?,
+                );
+            }
+        }
+        Ok(open)
+    }
 }
 
 /// The latest status reported by the simulation thread.
@@ -87,8 +126,19 @@ struct XixApp {
     notice: Option<String>,
     map: MapView,
     layer_data: LayerData,
-    /// Show census layers per state instead of per cell.
+    modes: Modes,
+    mode: MapMode,
+    /// The layer last shown in each mode, to return to.
+    last_layer: HashMap<MapMode, LayerChoice>,
+    /// Political color slot of each region (see `political.rs`).
+    region_slots: Vec<usize>,
+    /// Relief shading per cell, when there is elevation data.
+    hillshade: Option<Vec<f32>>,
+    relief: bool,
+    /// Show theme layers per state instead of per cell.
     by_state: bool,
+    /// How layers are cut into color classes.
+    classes: Classes,
     show_borders: bool,
     hovered: Option<CellIdx>,
     selected: Option<CellIdx>,
@@ -114,9 +164,27 @@ impl XixApp {
                 .variables()
                 .iter()
                 .position(|v| v.info.name == "pop_total")?;
-            Some(LayerData::base(i, &b.cells, &b.regions, &grid, false))
+            Some(LayerData::base(
+                i,
+                &b.cells,
+                &b.regions,
+                &grid,
+                false,
+                Classes::EqualSteps,
+            ))
         });
-        let layer_data = population.unwrap_or_else(|| LayerData::geo(Layer::Latitude, &grid));
+        let layer_data = population
+            .unwrap_or_else(|| LayerData::geo(Layer::Latitude, &grid, Classes::EqualSteps));
+        // `as_deref` turns `&Option<Arc<BaseData>>` into `Option<&BaseData>`.
+        let modes = Modes::new(base.as_deref());
+        let mode = modes.mode_of(layer_data.choice, base.as_deref());
+        let region_slots = base
+            .as_ref()
+            .map_or_else(Vec::new, |b| political::color_slots(&grid, &b.regions));
+        let hillshade = base
+            .as_ref()
+            .and_then(|b| b.cells.get(terrain::ELEVATION))
+            .map(|elevation| terrain::hillshade(&grid, &elevation.values));
         Self {
             status: Status {
                 date: scenario.start_date,
@@ -132,7 +200,14 @@ impl XixApp {
             notice,
             map,
             layer_data,
+            modes,
+            mode,
+            last_layer: HashMap::new(),
+            region_slots,
+            hillshade,
+            relief: true,
             by_state: false,
+            classes: Classes::EqualSteps,
             show_borders: true,
             hovered: None,
             selected: None,
@@ -144,18 +219,47 @@ impl XixApp {
         }
     }
 
+    /// Applies the command line's opening mode and selection.
+    fn open(&mut self, open: &Opening) {
+        if let Some(wanted) = &open.mode {
+            let found = self
+                .modes
+                .list
+                .iter()
+                .copied()
+                .find(|&m| self.modes.label(m).to_lowercase() == *wanted);
+            match found {
+                Some(mode) => self.set_mode(mode),
+                None => eprintln!("note: no map mode called {wanted:?}"),
+            }
+        }
+        if let Some((lat, lng)) = open.select {
+            self.selected = xix_core::h3o::LatLng::new(lat, lng)
+                .ok()
+                .and_then(|ll| self.grid.locate(ll));
+            if self.selected.is_none() {
+                eprintln!("note: no hex at {lat}, {lng}");
+            }
+        }
+    }
+
     /// Computes the values of a layer.
     fn layer(&self, choice: LayerChoice) -> LayerData {
+        // "By state" belongs to the theme modes (population, farming…).
+        let by_state = self.by_state && matches!(self.mode, MapMode::Theme(_));
         match (choice, &self.base) {
             (LayerChoice::Base(i), Some(b)) => {
-                LayerData::base(i, &b.cells, &b.regions, &self.grid, self.by_state)
+                LayerData::base(i, &b.cells, &b.regions, &self.grid, by_state, self.classes)
+            }
+            (LayerChoice::Political, Some(b)) => {
+                LayerData::political(&b.regions, &self.grid, b.cells.year())
             }
             (LayerChoice::Sim(i), _) if i < self.sim_layers.len() => {
-                LayerData::sim(i, &self.sim_layers[i])
+                LayerData::sim(i, &self.sim_layers[i], self.classes)
             }
-            (LayerChoice::Geo(layer), _) => LayerData::geo(layer, &self.grid),
+            (LayerChoice::Geo(layer), _) => LayerData::geo(layer, &self.grid, self.classes),
             // A base layer without base data, or a sim layer that is gone.
-            _ => LayerData::geo(Layer::Latitude, &self.grid),
+            _ => LayerData::geo(Layer::Latitude, &self.grid, self.classes),
         }
     }
 
@@ -186,7 +290,10 @@ impl XixApp {
         if let LayerChoice::Sim(i) = self.layer_data.choice
             && let Some(layer) = self.sim_layers.get(i)
         {
-            self.layer_data = LayerData::sim(i, layer);
+            self.layer_data = LayerData::sim(i, layer, self.classes);
+        } else if self.mode == MapMode::Economy && !self.sim_layers.is_empty() {
+            // The economy mode was opened before the model sent its layers.
+            self.layer_data = LayerData::sim(0, &self.sim_layers[0], self.classes);
         }
     }
 
@@ -260,25 +367,11 @@ impl XixApp {
         }
         ui.separator();
 
-        self.layer_picker(ui);
-        ui.add_space(4.0);
-        self.legend(ui);
-        if self.base.is_some() {
-            ui.checkbox(&mut self.show_borders, "State borders");
-        }
+        self.mode_picker(ui);
+        ui.add_space(6.0);
+        self.layer_list(ui);
         ui.separator();
-
-        // Show the hovered cell, or else the selected one.
-        match self
-            .hovered
-            .map(|c| ("Hovered cell", c))
-            .or(self.selected.map(|c| ("Selected cell", c)))
-        {
-            Some((title, idx)) => self.cell_info(ui, title, idx),
-            None => {
-                ui.weak("Hover over a cell to inspect it; click to select.");
-            }
-        }
+        ui.weak("Click a hex for its details.");
         ui.separator();
 
         self.states_table(ui);
@@ -290,45 +383,91 @@ impl XixApp {
         ui.weak("Drag to pan · scroll to zoom · Space to play/pause");
     }
 
-    fn layer_picker(&mut self, ui: &mut egui::Ui) {
+    /// The row of map modes.
+    fn mode_picker(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Map mode").strong());
+        let mut picked = None;
+        ui.horizontal_wrapped(|ui| {
+            for &mode in &self.modes.list {
+                let label = self.modes.label(mode);
+                if ui.selectable_label(self.mode == mode, label).clicked() {
+                    picked = Some(mode);
+                }
+            }
+        });
+        if let Some(mode) = picked
+            && mode != self.mode
+        {
+            self.set_mode(mode);
+        }
+    }
+
+    /// Switches mode, coming back to the layer last shown in it.
+    fn set_mode(&mut self, mode: MapMode) {
+        self.last_layer.insert(self.mode, self.layer_data.choice);
+        self.mode = mode;
+        let entries = self
+            .modes
+            .layers(mode, self.base.as_deref(), &self.sim_layers);
+        let remembered = self
+            .last_layer
+            .get(&mode)
+            .copied()
+            .filter(|c| entries.iter().any(|e| e.choice == *c));
+        if let Some(choice) = remembered.or(entries.first().map(|e| e.choice)) {
+            self.layer_data = self.layer(choice);
+        }
+    }
+
+    /// The current mode's layers and options.
+    fn layer_list(&mut self, ui: &mut egui::Ui) {
+        let entries = self
+            .modes
+            .layers(self.mode, self.base.as_deref(), &self.sim_layers);
         let mut choice = self.layer_data.choice;
         let by_state_before = self.by_state;
-
-        ui.label(RichText::new("Geography").strong());
-        for layer in Layer::ALL {
-            ui.radio_value(&mut choice, LayerChoice::Geo(layer), layer.label());
+        for entry in &entries {
+            let response = ui.radio_value(&mut choice, entry.choice, entry.label.as_str());
+            if let Some(hint) = &entry.hint {
+                response.on_hover_text(hint.as_str());
+            }
         }
-
-        // A clone of the `Arc` (a pointer copy), so the closure below can
-        // read the data while `self.by_state` is borrowed mutably.
-        if let Some(base) = self.base.clone() {
-            ui.add_space(4.0);
-            let year = base.cells.year();
-            egui::CollapsingHeader::new(RichText::new(format!("Census {year}")).strong())
-                .default_open(true)
-                .show(ui, |ui| {
-                    for (i, var) in base.cells.variables().iter().enumerate() {
-                        ui.radio_value(&mut choice, LayerChoice::Base(i), var.info.label.as_str())
-                            .on_hover_text(var.info.description.as_str());
-                    }
-                    ui.checkbox(&mut self.by_state, "By state").on_hover_text(
-                        "Each cell shows its state's value: totals become densities over the \
-                         state's land, rates and shares become the state's mean.",
-                    );
-                });
+        match self.mode {
+            MapMode::Political => {
+                ui.weak("Colors only tell neighbors apart. Territories are paler.");
+            }
+            MapMode::Terrain => {
+                if self.hillshade.is_some() {
+                    ui.checkbox(&mut self.relief, "Relief shading")
+                        .on_hover_text(
+                            "Shades each hex as if lit from the northwest, with the slope \
+                         between hex centers exaggerated 40 times.",
+                        );
+                }
+                ui.weak("NOAA ETOPO 2022: today's terrain, a fine stand-in for 1850.");
+            }
+            MapMode::Theme(_) => {
+                ui.checkbox(&mut self.by_state, "By state").on_hover_text(
+                    "Each cell shows its state's value: totals become densities over the \
+                     state's land, rates and shares become the state's mean.",
+                );
+            }
+            MapMode::Economy => {
+                let placeholder = if self.base.is_some() {
+                    "Phase 2 placeholder: households placed by the 1850 free population, \
+                     nothing else calibrated."
+                } else {
+                    "Phase 2 placeholder: synthetic population, not 1850 data."
+                };
+                ui.weak(placeholder);
+                if entries.is_empty() {
+                    ui.weak("Press Play (or Space) to start it.");
+                }
+            }
+            MapMode::Geography => {}
         }
-
-        ui.add_space(4.0);
-        let placeholder = if self.base.is_some() {
-            "Phase 2 placeholder: households placed by the 1850 free population, \
-             nothing else calibrated"
-        } else {
-            "Phase 2 placeholder: synthetic population, not 1850 data"
-        };
-        ui.label(RichText::new("Toy economy").strong())
-            .on_hover_text(placeholder);
-        for (i, layer) in self.sim_layers.iter().enumerate() {
-            ui.radio_value(&mut choice, LayerChoice::Sim(i), layer.name);
+        if self.base.is_some() {
+            ui.checkbox(&mut self.show_borders, "State borders");
         }
 
         let by_state_changed = self.by_state != by_state_before;
@@ -339,105 +478,277 @@ impl XixApp {
         }
     }
 
-    /// A horizontal color bar with the layer's range, plus a swatch for
+    /// The legend and the class choice, floating over the map's lower-left
+    /// corner (ocean and Mexico), so they stay in view whatever the side
+    /// panel shows.
+    fn legend_overlay(&mut self, ui: &egui::Ui, map_rect: egui::Rect) {
+        egui::Area::new(egui::Id::unique("legend"))
+            .fixed_pos(map_rect.left_bottom() + egui::vec2(10.0, -10.0))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    if self.layer_data.style == Style::Political {
+                        self.political_legend(ui);
+                    } else {
+                        self.legend(ui);
+                    }
+                    if self.layer_data.has_class_choice() {
+                        ui.add_space(4.0);
+                        self.class_picker(ui);
+                    }
+                });
+            });
+    }
+
+    fn class_picker(&mut self, ui: &mut egui::Ui) {
+        let before = self.classes;
+        ui.horizontal(|ui| {
+            for classes in [Classes::EqualSteps, Classes::Deciles] {
+                let hint = match classes {
+                    Classes::EqualSteps => {
+                        "Classes of equal width (equal ratios on a log scale): a color \
+                         means the same value range everywhere."
+                    }
+                    Classes::Deciles => {
+                        "Each class holds a tenth of the cells: the most contrast, but \
+                         two neighboring colors can be close in value."
+                    }
+                };
+                ui.selectable_value(
+                    &mut self.classes,
+                    classes,
+                    classes.label(self.layer_data.scale),
+                )
+                .on_hover_text(hint);
+            }
+        });
+        if self.classes != before {
+            self.layer_data = self.layer(self.layer_data.choice);
+        }
+    }
+
+    /// One row per class (swatch, value range, cell count), plus a row for
     /// cells with no data.
     fn legend(&self, ui: &mut egui::Ui) {
         let dark = ui.visuals().dark_mode;
         let data = &self.layer_data;
-        ui.label(&data.label);
-        let width = ui.available_width().min(260.0);
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 12.0), egui::Sense::hover());
-        let steps = 48;
-        for k in 0..steps {
-            let t0 = k as f32 / steps as f32;
-            let t1 = (k + 1) as f32 / steps as f32;
-            let seg = egui::Rect::from_x_y_ranges(
-                rect.left() + t0 * width..=rect.left() + t1 * width,
-                rect.y_range(),
-            );
-            ui.painter()
-                .rect_filled(seg, 0.0, colors::sequential((t0 + t1) / 2.0, dark));
+        ui.label(RichText::new(&data.label).strong());
+        // The unit, unless the label or the numbers already say it.
+        let unit = data.unit();
+        if !(unit.is_empty() || unit == "$" || unit == "%" || data.label.ends_with(unit)) {
+            ui.weak(unit);
         }
-        ui.horizontal(|ui| {
-            ui.set_width(width);
-            if data.min.is_finite() {
-                // On a log scale the lowest values (and zeros) share the
-                // bottom color.
-                let low = if data.scale == Scale::Log { "≤ " } else { "" };
-                ui.label(format!("{low}{}", data.format(data.min)));
-                if data.scale == Scale::Log {
-                    // The middle of a log scale is the geometric mean.
-                    ui.weak(format!("· {} ·", data.format(data.value_at(0.5))));
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(data.format(data.max));
-                });
-            } else {
-                ui.weak("no values");
-            }
-        });
-        ui.horizontal(|ui| {
-            if data.scale == Scale::Log {
-                ui.weak("log scale")
-                    .on_hover_text("Equal color steps are equal ratios (×10, ×100…).");
-            }
-            if data.has_missing {
-                let (swatch, _) =
-                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
-                ui.painter().rect_filled(swatch, 2.0, colors::no_data(dark));
-                ui.weak("no data");
-            }
-        });
-    }
-
-    fn cell_info(&self, ui: &mut egui::Ui, title: &str, idx: CellIdx) {
-        ui.label(RichText::new(title).strong());
-        let center = self.grid.center(idx);
-        egui::Grid::new("cell_info")
-            .num_columns(2)
-            .striped(true)
+        let swatch = |ui: &mut egui::Ui, color| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(18.0, 12.0), egui::Sense::hover());
+            ui.painter().rect_filled(rect, 2.0, color);
+        };
+        let n = data.n_classes();
+        egui::Grid::new("legend")
+            .num_columns(3)
+            .spacing([8.0, 2.0])
             .show(ui, |ui| {
-                if let Some(base) = &self.base {
-                    ui.label("State");
-                    let region = base.regions.of(idx).map(|r| base.regions.get(r));
-                    ui.label(region.map_or("–", |r| r.name.as_str()));
+                // Highest class first, as on most map legends.
+                for class in (0..n).rev() {
+                    swatch(ui, data.class_color(class, dark));
+                    ui.label(data.class_label(class));
+                    ui.weak(cells_text(data.counts[class]));
                     ui.end_row();
                 }
-                ui.label("H3 id");
-                ui.monospace(self.grid.h3(idx).to_string());
-                ui.end_row();
-                ui.label("Center");
-                ui.label(format!("{:.3}°, {:.3}°", center.lat(), center.lng()));
-                ui.end_row();
-                ui.label("Area");
-                ui.label(format!("{:.0} km²", self.grid.area_km2(idx)));
-                ui.end_row();
-                if self.by_state && matches!(self.layer_data.choice, LayerChoice::Base(_)) {
-                    ui.label(&self.layer_data.label);
-                    ui.label(self.layer_data.format_cell(idx));
-                    ui.end_row();
-                }
-                for layer in &self.sim_layers {
-                    ui.label(layer.name);
-                    let value = layer.values.get(idx.index()).copied().unwrap_or(f64::NAN);
-                    ui.label(layers::format_value(value, layer.unit, layer.decimals));
+                if data.has_missing {
+                    swatch(ui, colors::no_data(dark));
+                    ui.label("no data");
+                    let missing = data.values.iter().filter(|v| v.is_nan()).count();
+                    ui.weak(cells_text(missing));
                     ui.end_row();
                 }
             });
+    }
 
-        if let Some(base) = &self.base {
-            ui.add_space(4.0);
-            ui.label(RichText::new(format!("Census {}", base.cells.year())).strong())
-                .on_hover_text("Hover over a quality for the source.");
-            egui::Grid::new("cell_census")
-                .num_columns(3)
-                .striped(true)
-                .show(ui, |ui| {
-                    for var in base.cells.variables() {
-                        census_row(ui, base, var, idx);
+    /// One row per kind of region (state, territory…), with sample colors.
+    fn political_legend(&self, ui: &mut egui::Ui) {
+        let Some(base) = &self.base else { return };
+        let dark = ui.visuals().dark_mode;
+        ui.label(RichText::new(&self.layer_data.label).strong());
+        let mut regions = HashMap::new();
+        let mut cells = HashMap::new();
+        for (_, region) in base.regions.iter() {
+            *regions.entry(region.kind).or_insert(0) += 1;
+        }
+        for c in self.grid.indices() {
+            if let Some(r) = base.regions.of(c) {
+                *cells.entry(base.regions.get(r).kind).or_insert(0) += 1;
+            }
+        }
+        egui::Grid::new("political_legend")
+            .num_columns(3)
+            .spacing([8.0, 2.0])
+            .show(ui, |ui| {
+                for kind in RegionKind::ALL {
+                    let Some(&n) = regions.get(&kind) else {
+                        continue;
+                    };
+                    // States and territories show three of their colors.
+                    let samples: Vec<Color32> = match kind {
+                        RegionKind::State | RegionKind::Territory => (0..3)
+                            .map(|slot| {
+                                let sample = xix_core::base::Region {
+                                    id: String::new(),
+                                    name: String::new(),
+                                    kind,
+                                };
+                                political::region_color(&sample, slot, dark)
+                            })
+                            .collect(),
+                        _ => base
+                            .regions
+                            .iter()
+                            .find(|(_, r)| r.kind == kind)
+                            .map(|(i, r)| {
+                                political::region_color(r, self.region_slots[i.index()], dark)
+                            })
+                            .into_iter()
+                            .collect(),
+                    };
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(18.0, 12.0), egui::Sense::hover());
+                    let w = rect.width() / samples.len().max(1) as f32;
+                    for (k, color) in samples.iter().enumerate() {
+                        let part = egui::Rect::from_min_size(
+                            rect.min + egui::vec2(w * k as f32, 0.0),
+                            egui::vec2(w, rect.height()),
+                        );
+                        ui.painter().rect_filled(part, 0.0, *color);
                     }
+                    let plural = if n == 1 { "" } else { "s" };
+                    ui.label(format!("{} ({n})", kind.label()))
+                        .on_hover_text(format!("{n} region{plural}"));
+                    ui.weak(cells_text(cells.get(&kind).copied().unwrap_or(0)));
+                    ui.end_row();
+                }
+            });
+    }
+
+    /// The details window of the selected hex. Closing it (or Escape)
+    /// clears the selection.
+    fn cell_window(&mut self, ctx: &egui::Context, map_rect: egui::Rect) {
+        let Some(idx) = self.selected else { return };
+        let title = self
+            .base
+            .as_ref()
+            .and_then(|b| b.names.name(idx))
+            .map_or_else(|| format!("Hex {}", self.grid.h3(idx)), str::to_owned);
+        let mut open = true;
+        egui::Window::new(RichText::new(title).strong())
+            // A fixed id: the title changes with the hex, the window stays put.
+            .id(egui::Id::unique("cell_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            // Top left: the 1850 frontier, away from the crowded East where
+            // most clicks land. The window remembers where it is dragged.
+            .default_pos(map_rect.left_top() + egui::vec2(10.0, 10.0))
+            .default_width(300.0)
+            .show(ctx, |ui| self.cell_details(ui, idx));
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.selected = None;
+        }
+    }
+
+    fn cell_details(&self, ui: &mut egui::Ui, idx: CellIdx) {
+        if let Some(base) = &self.base {
+            if let Some(region) = base.regions.of(idx).map(|r| base.regions.get(r)) {
+                ui.label(format!("{} · {}", region.name, region.kind.label()));
+            }
+            if base
+                .names
+                .name(idx)
+                .is_some_and(|n| n.ends_with("(as of 1900)"))
+            {
+                ui.weak("No county here in 1850: named after the county of 1900.");
+            }
+            let also = base.names.also(idx);
+            if !also.is_empty() {
+                ui.weak(format!("Also parts of {}", also.join(", ")));
+            }
+            if let Some(pop) = base.cells.get("pop_total").and_then(|v| v.get(idx)) {
+                let land = base.cells.land_km2(idx).filter(|a| *a > 0.0);
+                let mut text = layers::format_value(pop, "people", 0);
+                if let Some(land) = land {
+                    let density = pop / land;
+                    let decimals = layers::auto_decimals(density);
+                    text += &format!(" · {}", layers::format_value(density, "per km²", decimals));
+                }
+                ui.label(RichText::new(text).size(16.0).strong());
+            }
+            ui.add_space(4.0);
+
+            // One section per variable group, in catalog order.
+            let mut groups: Vec<&str> = Vec::new();
+            for var in base.cells.variables() {
+                if !groups.contains(&var.info.group.as_str()) {
+                    groups.push(&var.info.group);
+                }
+            }
+            for group in groups {
+                egui::CollapsingHeader::new(modes::capitalized(group))
+                    .id_salt(("cell_group", group))
+                    .default_open(group == "population")
+                    .show(ui, |ui| {
+                        egui::Grid::new(("cell_vars", group))
+                            .num_columns(3)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for var in base.cells.variables() {
+                                    if var.info.group == group {
+                                        census_row(ui, base, var, idx);
+                                    }
+                                }
+                            });
+                    });
+            }
+        }
+
+        if !self.sim_layers.is_empty() {
+            egui::CollapsingHeader::new("Toy economy")
+                .id_salt("cell_economy")
+                .show(ui, |ui| {
+                    egui::Grid::new("cell_economy_grid")
+                        .num_columns(2)
+                        .striped(true)
+                        .show(ui, |ui| {
+                            for layer in &self.sim_layers {
+                                ui.label(layer.name);
+                                let value =
+                                    layer.values.get(idx.index()).copied().unwrap_or(f64::NAN);
+                                ui.label(layers::format_value(value, layer.unit, layer.decimals));
+                                ui.end_row();
+                            }
+                        });
                 });
         }
+
+        egui::CollapsingHeader::new("Hex")
+            .id_salt("cell_hex")
+            .show(ui, |ui| {
+                let center = self.grid.center(idx);
+                egui::Grid::new("cell_hex_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label("H3 id");
+                        ui.monospace(self.grid.h3(idx).to_string());
+                        ui.end_row();
+                        ui.label("Center");
+                        ui.label(format!("{:.3}°, {:.3}°", center.lat(), center.lng()));
+                        ui.end_row();
+                        ui.label("Area");
+                        ui.label(format!("{:.0} km²", self.grid.area_km2(idx)));
+                        ui.end_row();
+                        ui.label("Neighbors");
+                        ui.label(self.grid.neighbors(idx).len().to_string());
+                        ui.end_row();
+                    });
+            });
     }
 
     /// Every state with its cell count and the current census variable (or
@@ -517,33 +828,85 @@ impl XixApp {
         // `self.layer_data`: Rust allows this because they are different fields.
         let layer_data = &self.layer_data;
         let no_data = colors::no_data(dark);
+        // Political colors per region, computed once per frame (a few dozen).
+        let region_colors: Vec<Color32> = self.base.as_ref().map_or_else(Vec::new, |b| {
+            b.regions
+                .iter()
+                .map(|(i, r)| political::region_color(r, self.region_slots[i.index()], dark))
+                .collect()
+        });
+        let shading = match (&self.hillshade, layer_data.style, self.relief) {
+            (Some(shade), Style::Hypsometric, true) => Some(shade.as_slice()),
+            _ => None,
+        };
         let map = self.map.show(
             ui,
             &self.grid,
-            |idx| {
-                layer_data
-                    .normalized(idx)
-                    .map_or(no_data, |t| colors::sequential(t, dark))
+            |idx| match layer_data.style {
+                Style::Political => layer_data
+                    .values
+                    .get(idx.index())
+                    .filter(|v| !v.is_nan())
+                    .and_then(|&r| region_colors.get(r as usize).copied())
+                    .unwrap_or(no_data),
+                _ => match layer_data.class_of(idx) {
+                    Some(c) => {
+                        let color = layer_data.class_color(c, dark);
+                        shading.map_or(color, |s| colors::shade(color, s[idx.index()]))
+                    }
+                    None => no_data,
+                },
             },
             borders,
             &outlines,
         );
 
+        let map_rect = map.response.rect;
         self.hovered = map.hovered;
         if map.clicked.is_some() {
             self.selected = map.clicked;
         }
         if let Some(idx) = map.hovered {
-            let mut text = format!("{}: {}", layer_data.label, layer_data.format_cell(idx));
-            if let Some(base) = &self.base
-                && let Some(r) = base.regions.of(idx)
-            {
-                text = format!("{}\n{text}", base.regions.get(r).name);
+            let mut lines = Vec::new();
+            if let Some(base) = &self.base {
+                let region = base.regions.of(idx).map(|r| base.regions.get(r));
+                let place = match (base.names.name(idx), region) {
+                    (Some(name), Some(r)) => format!("{name}, {}", r.name),
+                    (Some(name), None) => name.to_owned(),
+                    (None, Some(r)) => r.name.clone(),
+                    (None, None) => String::new(),
+                };
+                if !place.is_empty() {
+                    lines.push(place);
+                }
+                if layer_data.style == Style::Political
+                    && let Some(r) = region
+                {
+                    lines.push(r.kind.label().to_owned());
+                }
+            }
+            if layer_data.style != Style::Political {
+                lines.push(format!(
+                    "{}: {}",
+                    layer_data.label,
+                    layer_data.format_cell(idx)
+                ));
             }
             map.response.on_hover_ui_at_pointer(|ui| {
-                ui.label(text);
+                ui.label(lines.join("\n"));
             });
         }
+        self.legend_overlay(ui, map_rect);
+        self.cell_window(&ui.ctx().clone(), map_rect);
+    }
+}
+
+/// "1 cell", "12 cells".
+fn cells_text(n: usize) -> String {
+    if n == 1 {
+        "1 cell".to_owned()
+    } else {
+        format!("{n} cells")
     }
 }
 

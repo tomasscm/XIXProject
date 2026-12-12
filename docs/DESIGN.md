@@ -77,7 +77,7 @@ XIXProject/
     xix-app/    # eframe UI
   content/  scenarios/  etl/  data/  docs/   # DESIGN.md, DATA.md, rust-notes.md, BACKLOG.md
 ```
-**Map:** H3 resolution 4 (about 1,770 km² per cell; 4,265 cells for the contiguous US: land in the 1850 or 1900 counties). Settlements give detail below cell level. Adaptive H3 refinement is possible later (cities, battlefields). The UI uses a US Albers Equal-Area projection with cell meshes cached.
+**Map:** H3 resolution 4 (about 1,770 km² per cell; 4,265 cells for the contiguous US: land in the 1850 or 1900 counties). `scenarios/us1850_r5.toml` runs the same data at resolution 5 (about 250 km², 29,867 cells) for comparison: everything per cell costs 7× as much, and the 1850 census adds nothing inside a county (see the backlog). Settlements give detail below cell level. Adaptive H3 refinement is possible later (cities, battlefields). The UI uses a US Albers Equal-Area projection with cell meshes cached.
 
 ## Time and scheduling
 - **One tick = one day.** Systems declare a cadence: daily, every N days, seasonal (crop windows by climate) or yearly on a date. Discrete events (elections, sessions, court terms, bank runs, battles) sit on a date-keyed queue.
@@ -309,12 +309,20 @@ Households use bounded-rational **multi-stage budgeting** over a **nested, non-h
 - **Access:** NHGIS and IPUMS require the **user's** free accounts and acceptance of their terms; the user downloads those extracts. Claude asks before any other download.
 
 ### The data layer as built (Phase 1)
-- **One source so far:** the NHGIS 1850 county tables (`1850_cPAX`) and state tables (`1850_sPAX`), with the 2008-basis county boundaries of 1850 and 1900. 19 variables reach the map: population by status, sex, nativity and urban residence; farms, improved acres and farm value; home manufactures; manufacturing capital, employment, output and establishments; water and rail transport. Method, checks and caveats: [DATA.md](DATA.md).
+- **Two sources so far:** NOAA's ETOPO 2022 relief model (mean elevation and ruggedness per cell) and the NHGIS 1850 county tables (`1850_cPAX`) and state tables (`1850_sPAX`), with the 2008-basis county boundaries of 1850 and 1900. 19 variables reach the map: population by status, sex, nativity and urban residence; farms, improved acres and farm value; home manufactures; manufacturing capital, employment, output and establishments; water and rail transport. Method, checks and caveats: [DATA.md](DATA.md).
 - **The cell list is data.** `xixetl build` decides which cells exist (`cells.parquet`), and Rust builds its `Grid` from that list (`Grid::from_cells`), so both sides agree by construction. Without the processed folder the scenario falls back to the rough outline, with a notice.
 - **Allocation:** area shares of county-by-cell pieces, renormalized over on-map pieces so totals are preserved; state-only totals spread by a proxy (*imputed*). Cell sums match the census rows exactly (0.0000% gap, nationally and in every state).
 - **Base data in Rust** (`xix_core::base`): `CellData` holds one `CellVariable` per variable, `values: Vec<f64>` indexed by `CellIdx` (NaN = no data) beside `provenance: Vec<Option<Provenance>>` (source index + quality). `Regions` is a partition of cells (each 1850 state or territory, by population majority) with `aggregate`: sums for extensive variables, weighted means for the rest (weight `"area"` = land area). `xix-data::processed` fills them from Parquet; `xix-core` stays free of file I/O.
 - **World:** `Scenario::load_world()` returns the grid, the optional `BaseData` and a notice. The toy economy places its households by free population (white + free colored: enslaved people held no money) and skips empty cells; its producers trade only with neighboring cells that have households, since a producer without workers would absorb money and never pay it out.
-- **Viewer:** a *Census 1850* layer group (counts as densities per km² of land on a log scale; shares as they are), a *By state* toggle, state borders drawn along cell edges between regions, a no-data color, an inspector listing every census value with its quality and source, and a states table. `xix data` prints the same summary in the terminal.
+- **Names and kinds:** each cell has a display name, the county holding most of its people within its own state ("Suffolk County"; land decides where nobody was counted; cells with no 1850 county take the 1900 one, marked "as of 1900"), plus the other counties holding a tenth or more. Each region has a kind (state, territory, district, unorganized, foreign). Names are for people only, never keys (`CellNames`, `RegionKind` in `xix_core::base`).
+- **Viewer: map modes.** A row of modes picks the theme; each lists its own layers and remembers the last one shown.
+  - *Political*: regions in six fills chosen so every pair stays distinct to normal and red-green color-blind vision; neighbors never share one (greedy DSatur graph coloring, `political.rs`). Territories take a paler tint of their color, unorganized land a warm neutral.
+  - *Terrain*: elevation in ten fixed bands (100 m … 2,500 m) with hypsometric tints, so a color always means one height, plus relief shading: each cell's slope is the least-squares plane through its neighbors' elevations, lit from the northwest with 40× vertical exaggeration (`terrain.rs`). Ruggedness on the viridis scale.
+  - *Theme modes* come from the catalog's variable `group` (population, agriculture, manufacturing, transport; climate or vegetation will appear by themselves once they have data), with the *By state* toggle.
+  - *Economy* shows the toy model's live layers; *Geography* the grid itself and land area.
+  - Sequential layers are binned into at most 10 classes (viridis; equal steps on a log or linear scale, or deciles), with the legend floating on the map. State borders follow cell edges; a gray marks no data.
+  - **Clicking a hex** opens a window: name, state and kind, the other counties, population and density, then every variable grouped by theme with its quality and source, the toy economy's values, and the hex's H3 id and geometry. Escape or the close button deselects.
+  - A states table, and `xix data` for the same summary in the terminal.
 
 ## Phases (each ends runnable; v1 first, depth later)
 - **Phase 0: Foundations.** *(done)*

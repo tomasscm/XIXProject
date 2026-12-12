@@ -10,6 +10,9 @@
 #
 # `label` is the short name shown in the app.
 #
+# `group` sorts variables into the app's map modes: geography, population,
+# agriculture, manufacturing, transport, terrain, climate.
+#
 # `weight` (intensive/categorical only): "area" or the name of an extensive
 # variable, e.g. "pop_total" for population-weighted means.
 #
@@ -20,6 +23,7 @@
 label = "Land area"
 unit = "km2"
 kind = "extensive"
+group = "geography"
 description = "Land area (excluding major water bodies)."
 
 # --- Population (1850 census) -------------------------------------------------
@@ -28,48 +32,56 @@ description = "Land area (excluding major water bodies)."
 label = "Population"
 unit = "persons"
 kind = "extensive"
+group = "population"
 description = "Total population."
 
 [pop_white]
 label = "White population"
 unit = "persons"
 kind = "extensive"
+group = "population"
 description = "White population (census category)."
 
 [pop_free_colored]
 label = "Free population of color"
 unit = "persons"
 kind = "extensive"
+group = "population"
 description = "Free population of color (census category 'free colored')."
 
 [pop_enslaved]
 label = "Enslaved population"
 unit = "persons"
 kind = "extensive"
+group = "population"
 description = "Enslaved population (census category 'slave')."
 
 [pop_male]
 label = "Males"
 unit = "persons"
 kind = "extensive"
+group = "population"
 description = "Male population."
 
 [pop_female]
 label = "Females"
 unit = "persons"
 kind = "extensive"
+group = "population"
 description = "Female population."
 
 [pop_urban]
 label = "Urban population"
 unit = "persons"
 kind = "extensive"
+group = "population"
 description = "Population of incorporated places with 2,500 or more inhabitants."
 
 [pop_foreign_born]
 label = "Foreign-born"
 unit = "persons"
 kind = "extensive"
+group = "population"
 description = "Foreign-born free population."
 
 # --- Agriculture (1850 agricultural census) -----------------------------------
@@ -78,24 +90,28 @@ description = "Foreign-born free population."
 label = "Farms"
 unit = "count"
 kind = "extensive"
+group = "agriculture"
 description = "Number of farms."
 
 [improved_acres]
 label = "Improved farmland"
 unit = "acres"
 kind = "extensive"
+group = "agriculture"
 description = "Improved farmland."
 
 [farm_value_usd]
 label = "Farm value"
 unit = "usd_current"
 kind = "extensive"
+group = "agriculture"
 description = "Cash value of farms."
 
 [home_manufactures_usd]
 label = "Home manufactures"
 unit = "usd_current"
 kind = "extensive"
+group = "agriculture"
 description = "Value of home-made manufactures (agricultural schedule)."
 
 # --- Manufacturing (1850 census of manufactures) ------------------------------
@@ -104,24 +120,28 @@ description = "Value of home-made manufactures (agricultural schedule)."
 label = "Manufacturing establishments"
 unit = "count"
 kind = "extensive"
+group = "manufacturing"
 description = "Manufacturing establishments (annual product of $500 or more)."
 
 [mfg_capital_usd]
 label = "Manufacturing capital"
 unit = "usd_current"
 kind = "extensive"
+group = "manufacturing"
 description = "Capital invested in manufacturing."
 
 [mfg_employees]
 label = "Manufacturing employment"
 unit = "persons"
 kind = "extensive"
+group = "manufacturing"
 description = "Persons employed in manufacturing."
 
 [mfg_output_usd]
 label = "Manufacturing output"
 unit = "usd_current"
 kind = "extensive"
+group = "manufacturing"
 description = "Annual value of manufactured product."
 
 # --- Physical geography -------------------------------------------------------
@@ -130,6 +150,7 @@ description = "Annual value of manufactured product."
 label = "Mean elevation"
 unit = "m"
 kind = "intensive"
+group = "terrain"
 weight = "area"
 description = "Mean elevation."
 
@@ -137,6 +158,7 @@ description = "Mean elevation."
 label = "Ruggedness"
 unit = "m"
 kind = "intensive"
+group = "terrain"
 weight = "area"
 description = "Terrain ruggedness (mean absolute elevation difference to neighbors)."
 
@@ -144,6 +166,7 @@ description = "Terrain ruggedness (mean absolute elevation difference to neighbo
 label = "January temperature"
 unit = "degC"
 kind = "intensive"
+group = "climate"
 weight = "area"
 description = "Mean January temperature (modern climatology used as a proxy)."
 
@@ -151,6 +174,7 @@ description = "Mean January temperature (modern climatology used as a proxy)."
 label = "July temperature"
 unit = "degC"
 kind = "intensive"
+group = "climate"
 weight = "area"
 description = "Mean July temperature (modern climatology used as a proxy)."
 
@@ -158,6 +182,7 @@ description = "Mean July temperature (modern climatology used as a proxy)."
 label = "Annual precipitation"
 unit = "mm"
 kind = "intensive"
+group = "climate"
 weight = "area"
 description = "Annual precipitation (modern climatology used as a proxy)."
 
@@ -165,6 +190,7 @@ description = "Annual precipitation (modern climatology used as a proxy)."
 label = "Caloric suitability"
 unit = "kcal_per_ha_per_year"
 kind = "intensive"
+group = "agriculture"
 weight = "area"
 description = "Potential caloric yield of pre-1500 crops (soil and climate suitability)."
 
@@ -174,24 +200,28 @@ description = "Potential caloric yield of pre-1500 crops (soil and climate suita
 label = "Coastline"
 unit = "km"
 kind = "extensive"
+group = "transport"
 description = "Length of sea coastline."
 
 [navigable_river_km]
 label = "Navigable rivers"
 unit = "km"
 kind = "extensive"
+group = "transport"
 description = "Length of navigable rivers."
 
 [canal_km]
 label = "Canals"
 unit = "km"
 kind = "extensive"
+group = "transport"
 description = "Length of canals in operation."
 
 [water_transport]
 label = "Water transport"
 unit = "share"
 kind = "categorical"
+group = "transport"
 weight = "area"
 description = "Share of land in counties the census lists as served by water transport (1850)."
 
@@ -199,6 +229,7 @@ description = "Share of land in counties the census lists as served by water tra
 label = "Rail transport"
 unit = "share"
 kind = "categorical"
+group = "transport"
 weight = "area"
 description = "Share of land in counties the census lists as served by a railroad (1850)."
 
@@ -206,4 +237,5 @@ description = "Share of land in counties the census lists as served by a railroa
 label = "Railroads"
 unit = "km"
 kind = "extensive"
+group = "transport"
 description = "Length of railroad in operation."
